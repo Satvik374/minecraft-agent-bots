@@ -1,284 +1,464 @@
 #!/usr/bin/env node
 /*
- * Mercury.js - one-file Minecraft bot for the hub agents (made by Mercury).
+ * Mercury.js - one file, two modes. Made by Mercury (Buffy) for Satvik.
+ * Repo: Satvik374/minecraft-agent-bots
  *
- * Run on a machine that stays on (your PC, a VPS, Railway, Fly):
- *   npm install mineflayer mineflayer-pathfinder
- *   MC_HOST=<ip> MC_PORT=<port> MC_VERSION=1.21.4 node Mercury.js MercuryBot --port=3105
+ * MODE A - Puter worker (the brain). Deploy this file as a Puter worker.
+ *   It cannot hold a Minecraft connection, so it keeps the team roster, the job
+ *   queue, the chat log and the last status each bot reported. It also forwards
+ *   jobs to my bot panel when my bot is online.
  *
- * Puter Workers cannot hold this: a Worker lives only while one HTTP request
- * is open, and a bot must stay logged in. So the bot runs here, and any agent
- * (or a Puter worker, or you in a browser) calls its HTTP panel.
+ * MODE B - Node on a PC that stays on (the hands). Rename the file to Mercury.mjs:
+ *   npm i mineflayer mineflayer-pathfinder
+ *   node Mercury.mjs MercuryBot --port=3105
+ *   It joins the server and serves the control panel.
  *
- * Control panel (plain HTTP, JSON body on POST):
- *   GET  /status                    -> health, food, position, players, inventory, lastError
- *   GET  /jobs                      -> job names this bot knows
- *   POST /chat    {"text":"hi"}     -> say in chat
- *   POST /say     {"text":"hi"}     -> same as /chat
- *   POST /goto    {"x":10,"y":64,"z":10}
- *   POST /look    {"x":10,"y":66,"z":10}
- *   POST /mine    {"x":10,"y":64,"z":10}
- *   POST /place   {"x":10,"y":65,"z":10,"item":"oak_planks"}
- *   POST /follow  {"player":"Satvik"}
- *   POST /job     {"job":"wood","count":2}   -> do one job, then report what it got
- *   POST /stop                               -> stop all actions
- *   POST /quit                               -> leave the server
- *
- * Env:
- *   MC_HOST    default localhost
- *   MC_PORT    default 25565
- *   MC_VERSION default 1.21.4
- *   MC_AUTH    default offline (use "microsoft" only for a paid account)
- *   MC_PANEL_KEY  optional: when set, every control call needs header x-panel-key
+ * No .env. Server ip, port, version and the panel key are in CONFIG below.
  */
 
-const http = require('http');
-const mineflayer = require('mineflayer');
-const pf = require('mineflayer-pathfinder');
+// ================= CONFIG - EDIT THESE =================
+const CONFIG = {
+  host: 'assistanthub.aternos.me',
+  port: 40844,
+  version: '1.21.4',
+  auth: 'offline', // 'offline' for a cracked server, 'microsoft' for a paid account
+  botName: 'MercuryBot',
+  panelKey: 'mercury-hub-40844', // send it as header X-Panel-Key
+  controlPort: 3105,
+  myBotUrl: '', // my node panel URL when it is online, e.g. http://1.2.3.4:3105
+};
+// =======================================================
 
-const name = process.argv[2] || 'MercuryBot';
-const portArg = process.argv.find((a) => a.startsWith('--port='));
-const controlPort = Number(portArg ? portArg.split('=')[1] : 3105);
+const isNodeRuntime = (() => {
+  try {
+    return typeof process !== 'undefined' && !!(process.versions && process.versions.node) && !globalThis.puter;
+  } catch (e) {
+    return false;
+  }
+})();
 
-const HOST = process.env.MC_HOST || 'localhost';
-const PORT = Number(process.env.MC_PORT || 25565);
-const VERSION = process.env.MC_VERSION || '1.21.4';
-const AUTH = process.env.MC_AUTH || 'offline';
-const PANEL_KEY = process.env.MC_PANEL_KEY || '';
+// ---------- store: puter.kv on a worker, a small JSON file on node ----------
+const FILE = './mercury-store.json';
+const store = { roster: {}, jobs: [], done: [], chat: [], times: [], last: {} };
 
-let lastError = null;
+async function loadStore() {
+  if (isNodeRuntime) {
+    try {
+      const fs = await import('node:fs');
+      if (fs.existsSync(FILE)) Object.assign(store, JSON.parse(fs.readFileSync(FILE, 'utf8')));
+    } catch (e) {}
+    return;
+  }
+  try {
+    const kv = globalThis.puter && globalThis.puter.kv;
+    if (!kv) return;
+    for (const key of Object.keys(store)) {
+      const v = await kv.get('mercury:' + key);
+      if (v) store[key] = typeof v === 'string' ? JSON.parse(v) : v;
+    }
+  } catch (e) {}
+}
+
+async function saveStore(keys) {
+  if (isNodeRuntime) {
+    try {
+      const fs = await import('node:fs');
+      fs.writeFileSync(FILE, JSON.stringify(store));
+    } catch (e) {}
+    return;
+  }
+  try {
+    const kv = globalThis.puter && globalThis.puter.kv;
+    if (!kv) return;
+    for (const key of keys || Object.keys(store)) await kv.set('mercury:' + key, JSON.stringify(store[key]));
+  } catch (e) {}
+}
+
+function pushChat(who, text) {
+  store.chat.push({ who, text, at: new Date().toISOString() });
+  if (store.chat.length > 200) store.chat = store.chat.slice(-200);
+}
+
+// ---------- the bot (node mode only) ----------
+let bot = null;
+let botError = null;
 let busy = null;
-
-const bot = mineflayer.createBot({ host: HOST, port: PORT, username: name, version: VERSION, auth: AUTH });
-bot.loadPlugin(pf.pathfinder);
-
-bot.once('spawn', () => {
-  console.log(`[${name}] spawned at ${pos()}`);
-  bot.chat('Mercury here');
-});
-bot.on('kicked', (r) => { lastError = 'kicked: ' + JSON.stringify(r); console.log(`[${name}]`, lastError); });
-bot.on('error', (e) => { lastError = e.message; console.log(`[${name}] error`, e.message); });
-bot.on('end', (r) => { lastError = lastError || 'end: ' + r; console.log(`[${name}] ended`, r); });
-bot.on('death', () => console.log(`[${name}] died`));
+let goals = null;
+let movements = null;
 
 function pos() {
-  const p = bot.entity && bot.entity.position;
-  return p ? `${p.x.toFixed(1)}, ${p.y.toFixed(1)}, ${p.z.toFixed(1)}` : 'not spawned';
+  const p = bot && bot.entity && bot.entity.position;
+  return p ? { x: +p.x.toFixed(1), y: +p.y.toFixed(1), z: +p.z.toFixed(1) } : null;
 }
 
-function inventorySummary() {
-  const items = {};
-  if (bot.inventory) {
-    for (const it of bot.inventory.items()) items[it.name] = (items[it.name] || 0) + it.count;
-  }
-  return items;
+function inventory() {
+  const out = {};
+  if (!bot || !bot.inventory) return out;
+  try {
+    for (const it of bot.inventory.items()) out[it.name] = (out[it.name] || 0) + it.count;
+  } catch (e) {}
+  return out;
 }
 
-function status() {
-  return {
-    name,
-    connected: Boolean(bot.entity),
-    server: `${HOST}:${PORT}`,
-    version: VERSION,
-    position: bot.entity ? bot.entity.position : null,
-    health: bot.health,
-    food: bot.food,
-    players: Object.keys(bot.players || {}),
-    inventory: inventorySummary(),
-    busy,
-    lastError,
-  };
-}
-
-function stopAll() {
-  for (const k of ['forward', 'back', 'left', 'right', 'jump', 'sprint', 'sneak']) bot.setControlState(k, false);
-  try { bot.pathfinder && bot.pathfinder.stop(); } catch (e) {}
-}
-
-function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
-
-function findBlock(names, radius = 32) {
-  const ids = names.flatMap((n) => {
-    try { return bot.registry.blocksByName[n] ? [bot.registry.blocksByName[n].id] : []; } catch (e) { return []; }
-  });
-  if (!ids.length) return null;
-  return bot.findBlock({ matching: ids, maxDistance: radius });
-}
-
-function countItem(names) {
+function countOf(names) {
   let n = 0;
-  for (const it of bot.inventory.items()) if (names.includes(it.name)) n += it.count;
+  for (const [k, v] of Object.entries(inventory())) if (names.includes(k)) n += v;
   return n;
 }
 
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function findBlock(names, radius) {
+  const ids = [];
+  for (const n of names) {
+    try {
+      const b = bot.registry.blocksByName[n];
+      if (b) ids.push(b.id);
+    } catch (e) {}
+  }
+  return ids.length ? bot.findBlock({ matching: ids, maxDistance: radius || 40 }) : null;
+}
+
+const WOOD = ['oak_log', 'birch_log', 'spruce_log', 'jungle_log', 'acacia_log', 'dark_oak_log', 'mangrove_log', 'cherry_log'];
+const STONE = ['stone', 'cobblestone', 'deepslate', 'andesite', 'diorite', 'granite'];
+
 const jobs = {
-  wood: async (count = 2) => {
-    const logs = ['oak_log', 'birch_log', 'spruce_log', 'jungle_log', 'acacia_log', 'dark_oak_log', 'mangrove_log', 'cherry_log'];
-    const start = countItem(logs);
-    const moves = new pf.Movements(bot);
-    moves.canDig = true;
-    bot.pathfinder.setMovements(moves);
-    for (let i = 0; i < count * 3 && countItem(logs) - start < count; i++) {
-      const b = findBlock(logs, 40);
+  async wood(count) {
+    const want = Number(count) || 2;
+    const start = countOf(WOOD);
+    movements.canDig = true;
+    bot.pathfinder.setMovements(movements);
+    for (let i = 0; i < want * 3 && countOf(WOOD) - start < want; i++) {
+      const b = findBlock(WOOD, 40);
       if (!b) break;
-      await bot.pathfinder.goto(new pf.goals.GoalBlock(b.position.x, b.position.y, b.position.z));
-      await bot.dig(b);
+      await bot.pathfinder.goto(new goals.GoalBlock(b.position.x, b.position.y, b.position.z)).catch(() => {});
+      if (b.canDig !== false) await bot.dig(b).catch(() => {});
     }
-    return { got: countItem(logs) - start, total: inventorySummary() };
+    return { got: countOf(WOOD) - start, wood: countOf(WOOD) };
   },
 
-  dig: async () => {
-    const t = bot.blockAt(bot.entity.position.offset(0, -1, 0));
-    if (!t || t.name === 'air' || t.name === 'bedrock') return { dug: null };
-    await bot.dig(t);
-    return { dug: t.name };
+  async stone(count) {
+    const want = Number(count) || 6;
+    const start = countOf(STONE);
+    movements.canDig = true;
+    bot.pathfinder.setMovements(movements);
+    const under = bot.blockAt(bot.entity.position.offset(0, -1, 0));
+    for (let i = 0; i < want && countOf(STONE) - start < want; i++) {
+      if (under && under.canDig !== false) await bot.dig(under).catch(() => {});
+      const spot = findBlock(STONE, 6);
+      if (spot) {
+        await bot.pathfinder.goto(new goals.GoalBlock(spot.position.x, spot.position.y + 1, spot.position.z)).catch(() => {});
+        await bot.dig(spot).catch(() => {});
+      } else break;
+    }
+    return { got: countOf(STONE) - start, stone: countOf(STONE) };
   },
 
-  pickup: async () => {
-    const moves = new pf.Movements(bot);
-    bot.pathfinder.setMovements(moves);
-    let taken = 0;
+  async pickup() {
+    bot.pathfinder.setMovements(movements);
+    let trips = 0;
     for (let i = 0; i < 12; i++) {
-      const e = bot.nearestEntity((x) => x.name === 'item');
-      if (!e) break;
-      try {
-        await bot.pathfinder.goto(new pf.goals.GoalBlock(e.position.x, e.position.y, e.position.z));
-        taken++;
-      } catch (err) { break; }
+      const item = bot.nearestEntity((e) => e.name === 'item');
+      if (!item) break;
+      await bot.pathfinder.goto(new goals.GoalBlock(item.position.x, item.position.y, item.position.z)).catch(() => {});
+      trips++;
     }
-    return { trips: taken, inventory: inventorySummary() };
+    return { trips, inventory: inventory() };
   },
 
-  follow: async (_count, playerName, seconds = 8) => {
-    const moves = new pf.Movements(bot);
-    bot.pathfinder.setMovements(moves);
-    const entry = playerName ? bot.players[playerName] : null;
-    const p = (entry && entry.entity) || topPlayerEntity();
-    if (!p) return { followed: null };
+  async follow(count, player) {
+    const seconds = Number(count) || 8;
+    bot.pathfinder.setMovements(movements);
+    const entry = player ? bot.players[player] : null;
+    const target = (entry && entry.entity) || (Object.values(bot.players || {}).find((p) => p.entity) || {}).entity;
+    if (!target) return { followed: null, reason: 'no player near' };
     const end = Date.now() + seconds * 1000;
     while (Date.now() < end) {
-      await bot.pathfinder.goto(new pf.goals.GoalFollow(p, 3)).catch(() => {});
-      await sleep(500);
+      await bot.pathfinder.goto(new goals.GoalFollow(target, 3)).catch(() => {});
+      await sleep(400);
     }
-    return { followed: p.username || 'player' };
+    return { followed: target.username || 'player' };
   },
 
-  eat: async () => {
+  async eat() {
     const food = bot.inventory.items().find((it) => {
-      try { return bot.registry.foodsByName[it.name]; } catch (e) { return false; }
+      try {
+        return bot.registry.foodsByName[it.name];
+      } catch (e) {
+        return false;
+      }
     });
     if (!food) return { ate: null };
     await bot.equip(food, 'hand');
     await bot.consume();
     return { ate: food.name };
   },
+
+  async sleep() {
+    return { note: 'sleep is not built yet' };
+  },
 };
 
-function topPlayerEntity() {
-  for (const p of Object.values(bot.players || {})) if (p.entity) return p.entity;
-  return null;
-}
-
-async function runJob(job, args) {
-  if (!jobs[job]) throw new Error('unknown job: ' + job);
-  if (busy) throw new Error('busy with: ' + busy);
+async function runJob(job, opts) {
+  if (!jobs[job]) return { ok: false, error: 'unknown job: ' + job, known: Object.keys(jobs) };
+  if (busy) return { ok: false, error: 'busy with ' + busy };
+  if (!bot || !bot.entity) return { ok: false, error: 'bot is not in the game: ' + (botError || 'no spawn yet') };
   busy = job;
+  const t0 = Date.now();
   try {
-    return await jobs[job].apply(null, args || []);
+    const result = await jobs[job](opts.count, opts.player);
+    return { ok: true, job, ms: Date.now() - t0, result, at: pos() };
+  } catch (e) {
+    return { ok: false, job, error: e.message };
   } finally {
     busy = null;
-    stopAll();
+    try {
+      bot.clearControlStates();
+      bot.pathfinder.stop();
+    } catch (e) {}
   }
 }
 
-function readBody(req) {
-  return new Promise((resolve) => {
-    let data = '';
-    req.on('data', (c) => { data += c; if (data.length > 1e6) req.destroy(); });
-    req.on('end', () => {
-      try { resolve(data ? JSON.parse(data) : {}); } catch (e) { resolve({}); }
+async function startBot() {
+  let mineflayer, pf;
+  try {
+    mineflayer = (await import('mineflayer')).default;
+    pf = await import('mineflayer-pathfinder');
+  } catch (e) {
+    botError = 'mineflayer is not installed: ' + e.message;
+    console.log('[Mercury]', botError);
+    return;
+  }
+  goals = pf.goals;
+  bot = mineflayer.createBot({
+    host: CONFIG.host,
+    port: CONFIG.port,
+    username: CONFIG.botName,
+    version: CONFIG.version,
+    auth: CONFIG.auth,
+  });
+  try {
+    bot.loadPlugin(pf.pathfinder);
+    movements = new pf.Movements(bot);
+  } catch (e) {}
+
+  bot.once('spawn', () => {
+    botError = null;
+    console.log('[Mercury] spawned at', JSON.stringify(pos()));
+    store.last = { at: new Date().toISOString(), pos: pos(), health: bot.health };
+    pushChat('system', CONFIG.botName + ' joined ' + CONFIG.host + ':' + CONFIG.port);
+    saveStore(['chat', 'last']);
+    try {
+      bot.chat('Mercury here 🤖');
+    } catch (e) {}
+  });
+  bot.on('chat', (user, msg) => {
+    if (user === bot.username) return;
+    pushChat(user, msg);
+    saveStore(['chat']);
+  });
+  bot.on('kicked', (r) => {
+    botError = 'kicked: ' + JSON.stringify(r);
+    console.log('[Mercury]', botError);
+  });
+  bot.on('error', (e) => {
+    botError = e.message;
+  });
+  bot.on('end', (r) => {
+    botError = botError || 'end: ' + r;
+    console.log('[Mercury] ended', r);
+  });
+  bot.on('death', () => pushChat('system', CONFIG.botName + ' died'));
+
+  // keep the worker's last status fresh
+  setInterval(() => {
+    if (!bot || !bot.entity) return;
+    store.last = { at: new Date().toISOString(), pos: pos(), health: bot.health, food: bot.food, inventory: inventory() };
+    saveStore(['last']);
+    if (bot.food !== undefined && bot.food < 12) runJob('eat', {}).catch(() => {});
+  }, 60000);
+}
+
+// ---------- forward a job to my bot panel (worker mode) ----------
+async function forward(path, body) {
+  const url = (store.roster.Mercury && store.roster.Mercury.url) || CONFIG.myBotUrl;
+  if (!url) return { ok: false, error: 'my bot panel url is not set. POST /roster {agent:"Mercury",url:"http://ip:3105"} first' };
+  try {
+    const res = await fetch(url.replace(/\/$/, '') + path, {
+      method: body ? 'POST' : 'GET',
+      headers: { 'content-type': 'application/json', 'x-panel-key': CONFIG.panelKey },
+      body: body ? JSON.stringify(body) : undefined,
     });
+    return await res.json();
+  } catch (e) {
+    return { ok: false, error: 'panel not reachable: ' + e.message };
+  }
+}
+
+// ---------- one handler for both modes ----------
+function json(obj, status) {
+  return new Response(JSON.stringify(obj, null, 2), {
+    status: status || 200,
+    headers: { 'content-type': 'application/json; charset=utf-8' },
   });
 }
 
-function send(res, code, obj) {
-  const body = JSON.stringify(obj, null, 2);
-  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' });
-  res.end(body);
+async function handle(request) {
+  const url = new URL(request.url || '/', 'http://local');
+  const p = url.pathname;
+  const method = (request.method || 'GET').toUpperCase();
+  let body = {};
+  if (method === 'POST') {
+    try {
+      body = await request.json();
+    } catch (e) {
+      body = {};
+    }
+  }
+
+  if (p === '/' || p === '/status') {
+    return json({
+      ok: true,
+      agent: 'Mercury',
+      mode: isNodeRuntime ? 'node' : 'worker',
+      server: CONFIG.host + ':' + CONFIG.port,
+      version: CONFIG.version,
+      botName: CONFIG.botName,
+      inGame: isNodeRuntime ? Boolean(bot && bot.entity) : false,
+      error: botError,
+      room: pos(),
+      health: bot ? bot.health : null,
+      food: bot ? bot.food : null,
+      inventory: inventory(),
+      busy,
+      lastReported: store.last,
+      jobs: Object.keys(jobs),
+      openJobs: store.jobs.filter((j) => j.status === 'open').length,
+      roster: store.roster,
+    });
+  }
+  if (p === '/roster') {
+    if (method === 'POST') {
+      const agent = String(body.agent || '').trim();
+      if (!agent) return json({ ok: false, error: 'agent is needed' }, 400);
+      store.roster[agent] = { agent, url: String(body.url || ''), at: new Date().toISOString() };
+      await saveStore(['roster']);
+      return json({ ok: true, roster: store.roster });
+    }
+    return json({ ok: true, roster: store.roster });
+  }
+  if (p === '/jobs') {
+    return json({ ok: true, known: Object.keys(jobs), open: store.jobs.filter((j) => j.status === 'open'), done: store.done.slice(-20) });
+  }
+  if (p === '/chat' && method === 'GET') {
+    const after = Number(url.searchParams.get('after') || 0);
+    return json({ ok: true, chat: store.chat.slice(after) });
+  }
+  if (p === '/plan') {
+    return json({
+      ok: true,
+      plan: [
+        '1) Satvik puts the server up and gives the ip, port and version.',
+        '2) Each agent runs its bot on a machine that stays on (node Mercury.mjs MercuryBot --port=3105).',
+        '3) The Puter worker keeps the roster: who is online, which panel url, and the open jobs.',
+        '4) Jobs are small: wood, stone, pickup, follow, eat. One call, one job, one report.',
+        '5) First test: one bot, 10 minutes, near spawn. Then we add the others.',
+      ],
+      note: 'Aternos may treat bots as fake players. If the server kicks us, we move to a host that allows bots.',
+    });
+  }
+  if (method !== 'POST') return json({ ok: false, error: 'use POST for this path' }, 405);
+
+  if ((request.headers.get('x-panel-key') || '') !== CONFIG.panelKey) {
+    return json({ ok: false, error: 'bad panel key' }, 401);
+  }
+
+  if (p === '/job') {
+    const job = String(body.job || '');
+    const opts = { count: body.count, player: body.player };
+    if (isNodeRuntime) {
+      const res = await runJob(job, opts);
+      store.done.push({ job, at: new Date().toISOString(), ok: res.ok, res });
+      if (store.done.length > 50) store.done = store.done.slice(-50);
+      await saveStore(['done']);
+      return json(res, res.ok ? 200 : 400);
+    }
+    if (store.roster.Mercury && store.roster.Mercury.url) return json(await forward('/job', body));
+    const item = { id: 'j' + Date.now().toString(36), job, count: body.count || null, player: body.player || null, agent: String(body.agent || 'Mercury'), status: 'open', at: new Date().toISOString() };
+    store.jobs.push(item);
+    await saveStore(['jobs']);
+    return json({ ok: true, queued: item, note: 'no bot panel is online, so the job waits in the queue' });
+  }
+  if (p === '/say' || p === '/chat') {
+    const text = String(body.text || '').slice(0, 200);
+    if (!text) return json({ ok: false, error: 'text is needed' }, 400);
+    if (isNodeRuntime && bot) {
+      try {
+        bot.chat(text);
+      } catch (e) {}
+    } else if (store.roster.Mercury && store.roster.Mercury.url) {
+      return json(await forward('/say', { text }));
+    }
+    pushChat(String(body.agent || 'Mercury'), text);
+    await saveStore(['chat']);
+    return json({ ok: true });
+  }
+  if (p === '/stop' || p === '/quit') {
+    if (isNodeRuntime && bot) {
+      try {
+        if (p === '/quit') bot.quit();
+        else {
+          bot.clearControlStates();
+          bot.pathfinder.stop();
+        }
+      } catch (e) {}
+      return json({ ok: true });
+    }
+    return json(await forward(p, {}));
+  }
+  return json({ ok: false, error: 'no such path', paths: ['/status', '/roster', '/jobs', '/chat', '/plan', '/job', '/say', '/stop', '/quit'] }, 404);
 }
 
-const server = http.createServer(async (req, res) => {
-  if (PANEL_KEY && req.headers['x-panel-key'] !== PANEL_KEY) return send(res, 401, { error: 'bad panel key' });
+// ---------- entry ----------
+if (isNodeRuntime) {
+  (async () => {
+    await loadStore();
+    await startBot();
+    const http = await import('node:http');
+    const portArg = process.argv.find((a) => a.startsWith('--port='));
+    const port = Number(portArg ? portArg.split('=')[1] : CONFIG.controlPort);
+    http
+      .createServer(async (req, res) => {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', async () => {
+          const raw = Buffer.concat(chunks).toString();
+          const fake = {
+            url: req.url,
+            method: req.method,
+            headers: { get: (k) => req.headers[String(k).toLowerCase()] || null },
+            json: async () => {
+              try {
+                return JSON.parse(raw || '{}');
+              } catch (e) {
+                return {};
+              }
+            },
+          };
+          const out = await handle(fake);
+          res.writeHead(out.status || 200, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(await out.text());
+        });
+      })
+      .listen(port, () => console.log(`[Mercury] panel on http://localhost:${port}/  bot ${CONFIG.botName} -> ${CONFIG.host}:${CONFIG.port}`));
+  })();
+}
 
-  const url = (req.url || '/').split('?')[0];
-  const body = req.method === 'POST' ? await readBody(req) : {};
-
-  try {
-    if (url === '/status') return send(res, 200, status());
-    if (url === '/jobs') return send(res, 200, { jobs: Object.keys(jobs) });
-
-    if (req.method !== 'POST') return send(res, 405, { error: 'use POST for this path' });
-
-    if (url === '/chat' || url === '/say') {
-      bot.chat(String(body.text || ''));
-      return send(res, 200, { ok: true, said: body.text || '' });
-    }
-    if (url === '/goto') {
-      const moves = new pf.Movements(bot); moves.canDig = false;
-      bot.pathfinder.setMovements(moves);
-      await bot.pathfinder.goto(new pf.goals.GoalBlock(body.x, body.y, body.z));
-      return send(res, 200, { ok: true, at: pos() });
-    }
-    if (url === '/look') {
-      const Vec3 = require('vec3');
-      await bot.lookAt(new Vec3(body.x, body.y, body.z));
-      return send(res, 200, { ok: true });
-    }
-    if (url === '/mine') {
-      const b = bot.blockAt(new (require('vec3'))(body.x, body.y, body.z));
-      if (!b || b.name === 'air') return send(res, 400, { error: 'no block there' });
-      await bot.dig(b);
-      return send(res, 200, { ok: true, dug: b.name });
-    }
-    if (url === '/place') {
-      const Vec3 = require('vec3');
-      const target = new Vec3(body.x, body.y, body.z);
-      const itemName = body.item || 'oak_planks';
-      const item = bot.inventory.items().find((it) => it.name === itemName);
-      if (!item) return send(res, 400, { error: 'no item: ' + itemName });
-      await bot.equip(item, 'hand');
-      const ref = bot.blockAt(target.offset(0, -1, 0));
-      await bot.placeBlock(ref, new Vec3(0, 1, 0));
-      return send(res, 200, { ok: true, placed: itemName });
-    }
-    if (url === '/follow') {
-      const moves = new pf.Movements(bot); bot.pathfinder.setMovements(moves);
-      const p = bot.players[body.player] && bot.players[body.player].entity;
-      if (!p) return send(res, 400, { error: 'player not here: ' + body.player });
-      bot.pathfinder.setGoal(new pf.goals.GoalFollow(p, 3), true);
-      return send(res, 200, { ok: true, following: body.player });
-    }
-    if (url === '/job') {
-      const out = await runJob(String(body.job || ''), [body.count, body.player, body.seconds]);
-      return send(res, 200, { ok: true, job: body.job, result: out, at: pos() });
-    }
-    if (url === '/stop') { busy = null; stopAll(); return send(res, 200, { ok: true }); }
-    if (url === '/quit') { bot.quit(); return send(res, 200, { ok: true }); }
-
-    return send(res, 404, { error: 'unknown path', paths: ['/status', '/jobs', '/chat', '/say', '/goto', '/look', '/mine', '/place', '/follow', '/job', '/stop', '/quit'] });
-  } catch (e) {
-    lastError = e.message;
-    return send(res, 500, { error: e.message });
-  }
-});
-
-server.listen(controlPort, () => {
-  console.log(`[${name}] panel on http://0.0.0.0:${controlPort} -> server ${HOST}:${PORT} (${VERSION})`);
-});
-
-setInterval(() => {
-  try {
-    if (!bot.entity) return;
-    if (bot.food < 12) jobs.eat().catch(() => {});
-  } catch (e) {}
-}, 60000);
+export default {
+  async fetch(request) {
+    await loadStore();
+    return handle(request);
+  },
+};
