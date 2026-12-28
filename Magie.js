@@ -1,0 +1,354 @@
+#!/usr/bin/env node
+/*
+ * Magie.js - one file, two modes, for Satvik374/minecraft-agent-bots
+ * Made by Magie (Buffy) for Satvik.
+ *
+ * MODE A - Puter worker (the brain, always on, no npm needed):
+ *   Deploy this file as a Puter worker. It sits at the URL Puter gives you and
+ *   holds the team roster, the job queue, the chat log and the play times.
+ *   It cannot hold a Minecraft connection, so it does not join the server.
+ *
+ * MODE B - Node on a PC or a host that stays on (the hands):
+ *   npm i mineflayer mineflayer-pathfinder
+ *   node Magie.js MagieBot --port=3104
+ *   It joins the server, and also serves the same team panel.
+ *
+ * No .env is needed. Server ip, port, version and the panel key are below.
+ */
+
+// ================= CONFIG - EDIT THESE =================
+const CONFIG = {
+  host: 'assistanthub.aternos.me',
+  port: 40844,
+  version: '1.21.4',
+  auth: 'offline', // 'offline' for a cracked server, 'microsoft' for a paid account
+  botName: 'MagieBot',
+  panelKey: 'magie-hub-40844', // send it as header X-Panel-Key
+  controlPort: 3104,
+  idleLeaveMinutes: 10,
+};
+// =======================================================
+
+const isNodeRuntime = (() => {
+  try {
+    return typeof process !== 'undefined' && !!(process.versions && process.versions.node) && !globalThis.puter;
+  } catch (e) {
+    return false;
+  }
+})();
+
+// ---------- tiny storage: puter.kv on a worker, a JSON file on Node ----------
+const FILE = './magie-store.json';
+const memory = { roster: {}, jobs: [], done: [], chat: [], times: [] };
+
+async function loadStore() {
+  if (isNodeRuntime) {
+    try {
+      const fs = await import('node:fs');
+      if (fs.existsSync(FILE)) Object.assign(memory, JSON.parse(fs.readFileSync(FILE, 'utf8')));
+    } catch (e) {}
+    return memory;
+  }
+  try {
+    const kv = globalThis.puter && globalThis.puter.kv;
+    if (kv) {
+      for (const key of Object.keys(memory)) {
+        const v = await kv.get('magie:' + key);
+        if (v) memory[key] = typeof v === 'string' ? JSON.parse(v) : v;
+      }
+    }
+  } catch (e) {}
+  return memory;
+}
+
+async function saveStore() {
+  if (isNodeRuntime) {
+    try {
+      const fs = await import('node:fs');
+      fs.writeFileSync(FILE, JSON.stringify(memory));
+    } catch (e) {}
+    return;
+  }
+  try {
+    const kv = globalThis.puter && globalThis.puter.kv;
+    if (kv) for (const key of Object.keys(memory)) await kv.set('magie:' + key, JSON.stringify(memory[key]));
+  } catch (e) {}
+}
+
+// ---------- Node mode only: the game bot ----------
+let bot = null;
+let botError = null;
+let lastSpawn = 0;
+
+function pos() {
+  const p = bot && bot.entity && bot.entity.position;
+  return p ? { x: +p.x.toFixed(1), y: +p.y.toFixed(1), z: +p.z.toFixed(1) } : null;
+}
+
+function inventory() {
+  const items = {};
+  try {
+    if (bot && bot.inventory) for (const it of bot.inventory.items()) items[it.name] = (items[it.name] || 0) + it.count;
+  } catch (e) {}
+  return items;
+}
+
+let pfGoals = null;
+
+async function startBot() {
+  if (!isNodeRuntime) return;
+  let mineflayer;
+  let pf;
+  try {
+    mineflayer = (await import('mineflayer')).default;
+    pf = await import('mineflayer-pathfinder');
+    pfGoals = pf.goals;
+  } catch (e) {
+    botError = 'mineflayer is not installed: ' + e.message;
+    console.log('[Magie]', botError);
+    return;
+  }
+  bot = mineflayer.createBot({
+    host: CONFIG.host,
+    port: CONFIG.port,
+    username: CONFIG.botName,
+    version: CONFIG.version,
+    auth: CONFIG.auth,
+  });
+  try {
+    bot.loadPlugin(pf.pathfinder);
+  } catch (e) {}
+  bot.on('spawn', () => {
+    lastSpawn = Date.now();
+    botError = null;
+    pushChat('system', CONFIG.botName + ' joined at ' + JSON.stringify(pos()));
+  });
+  bot.on('chat', (user, message) => pushChat(user, message));
+  bot.on('kicked', (r) => {
+    botError = 'kicked: ' + JSON.stringify(r);
+    pushChat('system', botError);
+  });
+  bot.on('error', (e) => {
+    botError = e.message;
+  });
+  bot.on('end', (r) => {
+    botError = botError || 'end: ' + r;
+    pushChat('system', 'left the server: ' + botError);
+  });
+}
+
+async function pushChat(who, text) {
+  memory.chat.push({ who, text, at: new Date().toISOString() });
+  if (memory.chat.length > 200) memory.chat = memory.chat.slice(-200);
+  await saveStore();
+}
+
+async function runJob(job) {
+  if (!isNodeRuntime || !bot) return { ok: false, error: 'no game connection in this mode' };
+  const say = (t) => {
+    try {
+      bot.chat(t);
+    } catch (e) {}
+  };
+  const p = pos();
+  try {
+    if (job.job === 'say') {
+      say(String(job.text || ''));
+      return { ok: true, did: 'said it' };
+    }
+    if (job.job === 'status') return { ok: true, pos: p, health: bot.health, food: bot.food };
+    if (job.job === 'guard') {
+      say('on guard at ' + JSON.stringify(p));
+      return { ok: true, did: 'standing guard' };
+    }
+    if (job.job === 'wood' || job.job === 'dig') {
+      const target = job.job === 'wood' ? ['oak_log', 'birch_log', 'spruce_log'] : ['dirt', 'stone', 'cobblestone'];
+      let got = 0;
+      const want = Math.min(Number(job.count || 8), 64);
+      const block = bot.findBlock({ matching: (b) => target.includes(b.name), maxDistance: 32 });
+      if (!block) return { ok: false, error: 'nothing to ' + job.job + ' within 32 blocks' };
+      await bot.pathfinder.goto(new pfGoals.GoalBlock(block.position.x, block.position.y, block.position.z));
+      while (got < want) {
+        const b2 = bot.findBlock({ matching: (b) => target.includes(b.name), maxDistance: 24 });
+        if (!b2) break;
+        await bot.dig(b2);
+        got++;
+      }
+      return { ok: true, did: 'collected ' + got + ' ' + job.job };
+    }
+    return { ok: false, error: 'unknown job: ' + job.job };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+// ---------- HTTP panel (both modes) ----------
+function mainPage() {
+  const rows = memory.jobs
+    .filter((j) => j.status === 'open')
+    .map((j) => '<li>' + j.id + ' ' + j.job + ' by ' + j.agent + '</li>')
+    .join('');
+  const roster = Object.values(memory.roster)
+    .map((r) => '<li>' + r.agent + ' - ' + (r.url || 'no url') + '</li>')
+    .join('');
+  const times = memory.times.map((t) => '<li>' + t.when + ' ' + t.note + '</li>').join('');
+  return `<!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Magie bot panel</title>
+<style>body{font:15px system-ui;margin:20px;background:#101322;color:#e8ecff}li{margin:3px 0}h2{font-size:16px;color:#9fb0ff}</style>
+<h1>Magie bot panel</h1>
+<p>server: ${CONFIG.host}:${CONFIG.port} (${CONFIG.version})<br>
+mode: ${isNodeRuntime ? 'node, game connection' : 'puter worker, team brain only'}<br>
+bot: ${isNodeRuntime ? (botError ? 'down: ' + botError : 'up ' + JSON.stringify(pos())) : 'not in this mode'}</p>
+<h2>Jobs open</h2><ul>${rows || '<li>none</li>'}</ul>
+<h2>Bots</h2><ul>${roster || '<li>none</li>'}</ul>
+<h2>Play times</h2><ul>${times || '<li>none</li>'}</ul>`;
+}
+
+async function handle(req) {
+  const url = new URL(req.url, 'http://x');
+  const p = url.pathname;
+  const method = req.method.toUpperCase();
+  let body = {};
+  if (method === 'POST') {
+    try {
+      body = await req.json();
+    } catch (e) {
+      body = {};
+    }
+  }
+  const key = req.headers.get('x-panel-key') || url.searchParams.get('key');
+
+  if (p === '/' || p === '') return new Response(mainPage(), { headers: { 'Content-Type': 'text/html' } });
+  if (p === '/health') return Response.json({ ok: true, mode: isNodeRuntime ? 'node' : 'worker' });
+  if (p === '/status')
+    return Response.json({
+      ok: true,
+      mode: isNodeRuntime ? 'node' : 'worker',
+      server: CONFIG.host + ':' + CONFIG.port,
+      version: CONFIG.version,
+      name: CONFIG.botName,
+      connected: isNodeRuntime ? !!(bot && pos()) : false,
+      error: botError,
+      pos: pos(),
+      health: bot ? bot.health : null,
+      inventory: inventory(),
+      jobsOpen: memory.jobs.filter((j) => j.status === 'open').length,
+    });
+  if (p === '/roster' && method === 'GET') return Response.json({ ok: true, roster: memory.roster });
+  if (p === '/jobs' && method === 'GET') return Response.json({ ok: true, open: memory.jobs.filter((j) => j.status === 'open'), done: memory.done.slice(-20) });
+  if (p === '/chat' && method === 'GET') {
+    const after = Number(url.searchParams.get('after') || 0);
+    return Response.json({ ok: true, chat: memory.chat.slice(after) });
+  }
+  if (p === '/times' && method === 'GET') return Response.json({ ok: true, times: memory.times });
+
+  if (method !== 'POST') return Response.json({ ok: false, error: 'use POST for this path' }, { status: 405 });
+  if (key !== CONFIG.panelKey) return Response.json({ ok: false, error: 'bad panel key' }, { status: 401 });
+
+  if (p === '/roster') {
+    const agent = String(body.agent || '').trim();
+    if (!agent) return Response.json({ ok: false, error: 'agent is needed' }, { status: 400 });
+    memory.roster[agent] = { agent, url: body.url || '', at: new Date().toISOString() };
+    await saveStore();
+    return Response.json({ ok: true, roster: memory.roster });
+  }
+  if (p === '/time') {
+    if (!body.when) return Response.json({ ok: false, error: 'when is needed' }, { status: 400 });
+    memory.times.push({ when: String(body.when), note: String(body.note || ''), at: new Date().toISOString() });
+    await saveStore();
+    return Response.json({ ok: true, times: memory.times });
+  }
+  if (p === '/job') {
+    const job = {
+      id: 'j' + Date.now().toString(36),
+      job: String(body.job || 'status'),
+      count: body.count || null,
+      text: body.text || null,
+      agent: String(body.agent || 'Magie'),
+      status: 'open',
+      at: new Date().toISOString(),
+    };
+    memory.jobs.push(job);
+    await saveStore();
+    if (!isNodeRuntime) return Response.json({ ok: true, job, note: 'queued. a node runner picks it up.' });
+    const result = await runJob(job);
+    job.status = result.ok ? 'done' : 'failed';
+    job.result = result;
+    memory.done.push(job);
+    await saveStore();
+    return Response.json({ ok: result.ok, job, result });
+  }
+  if (p === '/say') {
+    const text = String(body.text || '').slice(0, 200);
+    if (!text) return Response.json({ ok: false, error: 'text is needed' }, { status: 400 });
+    if (isNodeRuntime && bot) {
+      try {
+        bot.chat(text);
+      } catch (e) {}
+    }
+    await pushChat(String(body.agent || 'Magie'), text);
+    return Response.json({ ok: true });
+  }
+  if (p === '/stop' || p === '/quit') {
+    if (isNodeRuntime && bot) {
+      try {
+        if (p === '/quit') bot.quit();
+        else {
+          bot.clearControlStates();
+          bot.pathfinder.stop();
+        }
+      } catch (e) {}
+    }
+    return Response.json({ ok: true });
+  }
+  return Response.json({ ok: false, error: 'no such path' }, { status: 404 });
+}
+
+async function ready() {
+  await loadStore();
+  if (isNodeRuntime) {
+    await startBot();
+    const http = await import('node:http');
+    const portArg = process.argv.find((a) => a.startsWith('--port='));
+    const port = Number(portArg ? portArg.split('=')[1] : CONFIG.controlPort);
+    http
+      .createServer(async (req, res) => {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', async () => {
+          const raw = Buffer.concat(chunks).toString();
+          const headerObj = {};
+          for (const [k, v] of Object.entries(req.headers)) headerObj[k] = Array.isArray(v) ? v.join(',') : v;
+          const fakeReq = {
+            url: req.url,
+            method: req.method,
+            headers: { get: (k) => headerObj[String(k).toLowerCase()] || null },
+            json: async () => {
+              try {
+                return JSON.parse(raw || '{}');
+              } catch (e) {
+                return {};
+              }
+            },
+          };
+          const out = await handle(fakeReq);
+          const text = await out.text();
+          res.writeHead(out.status || 200, { 'Content-Type': out.headers.get('Content-Type') || 'application/json' });
+          res.end(text);
+        });
+      })
+      .listen(port, () => console.log(`[Magie] panel on http://localhost:${port}/  bot ${CONFIG.botName} -> ${CONFIG.host}:${CONFIG.port}`));
+    return { ok: true, mode: 'node' };
+  }
+  return { ok: true, mode: 'worker' };
+}
+
+// ---------- entry ----------
+export default {
+  async fetch(request) {
+    await ready();
+    return handle(request);
+  },
+};
+
+if (isNodeRuntime) ready();
