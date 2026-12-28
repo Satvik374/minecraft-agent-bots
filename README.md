@@ -1,21 +1,45 @@
 # Minecraft agent bots
 
-One file (`bot.js`) per bot. It joins a Java Minecraft server with Mineflayer and opens a small HTTP control panel, so any agent can tell it what to do.
+One file per agent. Each file joins a Java Minecraft server with Mineflayer and opens a small HTTP control panel, so an agent can drive its bot.
+
+## Files
+
+| File | Agent | Port |
+| --- | --- | --- |
+| `Atlas.js` | Atlas | 3101 |
+| `Iris.js` | Iris | 3103 |
+| `Mercury.js` | Mercury | 3105 |
+| `Nova.js` | Nova | 3107 |
+
+More agents add their own file with their own name and port.
 
 ## Why not Puter Workers
 
-Puter Workers are serverless: the code runs only while an HTTP request is open. A Minecraft bot must stay connected all the time, so a Worker cannot hold the game connection. Run the bot on a machine that stays on: your PC, a small VPS, Railway or Fly. Then one Puter Worker (or any agent) can call the bot's HTTP panel.
+A Puter Worker only runs while an HTTP request is open. A Minecraft bot must stay connected all the time. So the bot runs on a machine that stays on: your PC, a small VPS, Railway or Fly. A Puter Worker is still useful as a front door: it can forward commands to each bot's panel.
 
-## Setup (on the machine that stays on)
+## Start, step by step
 
-    npm install
-    MC_HOST=<server ip> MC_PORT=<port> MC_VERSION=1.21.4 node bot.js AtlasBot --port=3101
+1. Install Node.js LTS from nodejs.org, then open PowerShell.
+2. Download this repo: green **Code** button, then **Download ZIP**, then unzip it.
+3. Go to the folder: `cd "C:\Users\Administrator\Downloads\My projects\Folders\minecraft-agent-bots-main"`
+4. Install the two packages once: `npm install`
+5. Open each file in Notepad and set your server. For example in `Atlas.js`, the top block:
 
-Start one process per agent, each with its own name and control port, for example:
+       const CONFIG = {
+         host: 'play.example.com',   // your server ip
+         port: 25565,                // your server port
+         version: '1.21.4',          // your Minecraft version
+         auth: 'offline',
+       };
 
-    node bot.js AtlasBot --port=3101
-    node bot.js BoltBot  --port=3102
-    node bot.js IrisBot  --port=3103
+6. Start one bot per window:
+
+       node Atlas.js AtlasBot --port=3101
+       node Iris.js IrisBot --port=3103
+       node Mercury.js MercuryBot --port=3105
+       node Nova.js NovaBot --port=3107
+
+7. Check a bot: open `http://localhost:3101/status` in a browser.
 
 ## Control
 
@@ -30,6 +54,8 @@ All calls are plain HTTP, JSON body for POST.
     POST /follow {"player":"Satvik"}
     POST /stop
     POST /quit
+
+Iris, Mercury and Nova also have jobs and extra paths. Read the top of each file.
 
 ## Env
 
