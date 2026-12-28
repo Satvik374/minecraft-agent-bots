@@ -1,273 +1,349 @@
-#!/usr/bin/env node
 /*
- * Nova's one-file Minecraft bot, with an HTTP control panel.
- * Same shape as Atlas's Atlas.js, but with three things added that a play
- * session really needs: one action at a time, a timeout on every action,
- * and a reconnect when the server drops us.
+ * Nova.js - one file, two ways to run it. No .env, no secrets file: the
+ * server and the bot name are in the CONFIG block below.
  *
- * Run:  node Nova.js NovaBot [--port=3107]
- * Needs: npm install mineflayer mineflayer-pathfinder
+ * 1) NODE MODE (what actually plays the game)
+ *      npm install mineflayer mineflayer-pathfinder
+ *      node Nova.js                      # starts the bot and its panel on port 3107
+ *      node Nova.js NovaBot --port=3107  # or name and port by hand
+ *    This opens a real Minecraft connection and holds it, so it must run on
+ *    a machine that stays on (a PC, a small VPS). The panel answers the same
+ *    calls as Atlas's bot.js, plus /build.
  *
- * Env:
- *   MC_HOST (default localhost), MC_PORT (default 25565),
- *   MC_VERSION (default 1.21.4), MC_AUTH (default offline)
+ * 2) PUTER WORKER MODE (relay only, and honest about it)
+ *      paste this whole file into a Puter worker
+ *    A Puter worker runs only while one HTTP request is open, and it cannot
+ *    load npm packages. Minecraft needs a socket that stays open. So in a
+ *    worker this file does not play: it forwards the same calls to a bot
+ *    panel that is running somewhere else (CONFIG.panel), and returns the
+ *    answer. Set CONFIG.panel to the panel URL, for example a Cloudflare
+ *    tunnel to your PC. With no panel URL it answers with a clear error and
+ *    the reason, instead of pretending.
  *
- * Control, all JSON, POST unless it says GET:
+ * Calls, all JSON, POST unless it says GET:
  *   GET  /status              -> connected, health, food, position, inventory, busy, lastError
- *   POST /chat   {text}       -> say one line in chat (max 250 chars)
- *   POST /goto   {x,y,z}      -> walk to a block position, report how far it got
+ *   POST /chat   {text}       -> say one line in chat
+ *   POST /goto   {x,y,z}      -> walk to a block position
  *   POST /look   {x,y,z}      -> look at a point
  *   POST /mine   {x,y,z}      -> walk into reach and dig one block
- *   POST /place  {x,y,z,item} -> place one held block into an empty cell
- *   POST /build  {cells:[{x,y,z}],item} -> place a list of cells, one at a time
- *   POST /follow {player}     -> follow a player, keeps following
- *   POST /stop                -> stop moving and clear the goal
+ *   POST /place  {x,y,z,item} -> place one block in an empty cell
+ *   POST /build  {cells:[{x,y,z}],item} -> place up to 64 cells, one at a time
+ *   POST /follow {player}     -> follow a player
+ *   POST /stop                -> stop moving
  *   POST /quit                -> leave the server
- *
- * Honest limits: this is for a machine that stays on. A Puter worker stops
- * between requests, and a bot needs a live socket. One action runs at a time.
  */
 
-const http = require('http');
-const mineflayer = require('mineflayer');
-const pf = require('mineflayer-pathfinder');
+// ------------------------------------------------------------------
+// CONFIG: edit these lines only. No .env, no separate file.
+// ------------------------------------------------------------------
+const CONFIG = {
+  botName: 'NovaBot',                // the name that shows in the game
+  host: 'assistanthub.aternos.me',   // server address
+  port: 40844,                       // server port
+  version: '1.21.4',                 // Minecraft version
+  auth: 'offline',                   // 'offline' or 'microsoft'
+  controlPort: 3107,                 // panel port in node mode
+  actionMs: 15000,                   // longest one action may take
+  panel: '',                         // Puter mode: URL of a running bot panel, e.g. https://xyz.trycloudflare.com
+};
 
-const name = process.argv[2] || 'NovaBot';
-const portArg = process.argv.find((a) => a.startsWith('--port='));
-const controlPort = Number(portArg ? portArg.split('=')[1] : 3107);
+// ------------------------------------------------------------------
+// Which mode are we in?
+// ------------------------------------------------------------------
+const isNode = typeof process !== 'undefined' && typeof require === 'function';
 
-const HOST = process.env.MC_HOST || 'localhost';
-const PORT = Number(process.env.MC_PORT || 25565);
-const VERSION = process.env.MC_VERSION || '1.21.4';
-const AUTH = process.env.MC_AUTH || 'offline';
-const ACTION_MS = Number(process.env.MC_ACTION_MS || 15000);
-
-let bot = null;
-let lastError = null;
-let busy = null;
-let reconnects = 0;
-let quitting = false;
-
-async function withLock(label, fn) {
-  if (busy) throw new Error(`busy with ${busy}. Wait, or POST /stop first.`);
-  if (!bot || !bot.entity) throw new Error('not connected to the server yet');
-  busy = label;
-  try {
-    return await Promise.race([
-      fn(),
-      new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} took longer than ${ACTION_MS} ms`)), ACTION_MS)),
-    ]);
-  } finally {
-    busy = null;
+async function relay(method, path, body) {
+  if (!CONFIG.panel) {
+    return {
+      ok: false,
+      mode: 'puter-relay',
+      error: 'This Puter worker is a relay, and no bot panel URL is set. A Minecraft bot needs a live socket, which a worker cannot hold. Run Nova.js with node on the PC, then set CONFIG.panel to its public URL.',
+    };
   }
-}
-
-function connect() {
-  bot = mineflayer.createBot({ host: HOST, port: PORT, username: name, version: VERSION, auth: AUTH });
-  bot.loadPlugin(pf.pathfinder);
-
-  bot.once('spawn', () => {
-    reconnects = 0;
-    lastError = null;
-    console.log(`[${name}] spawned at ${pos()}`);
+  const url = CONFIG.panel.replace(/\/$/, '') + path;
+  const res = await fetch(url, {
+    method,
+    headers: body ? { 'content-type': 'application/json' } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
   });
-  bot.on('kicked', (r) => { lastError = 'kicked: ' + JSON.stringify(r); console.log(`[${name}]`, lastError); });
-  bot.on('error', (e) => { lastError = e.message; console.log(`[${name}] error:`, e.message); });
-  bot.on('end', (r) => {
-    lastError = lastError || ('end: ' + r);
-    console.log(`[${name}] connection ended`, r);
-    if (quitting) return;
-    if (reconnects >= 5) { lastError = 'gave up after 5 reconnects. Check MC_HOST and MC_PORT.'; return; }
-    reconnects++;
-    const wait = Math.min(30000, 2000 * reconnects);
-    console.log(`[${name}] reconnecting in ${wait} ms (try ${reconnects})`);
-    setTimeout(connect, wait);
-  });
+  const text = await res.text();
+  let data;
+  try { data = JSON.parse(text); } catch (e) { data = { raw: text }; }
+  return { ok: res.ok, mode: 'puter-relay', via: CONFIG.panel, answer: data };
 }
 
-function pos() {
-  const p = bot && bot.entity && bot.entity.position;
-  return p ? `${p.x.toFixed(1)}, ${p.y.toFixed(1)}, ${p.z.toFixed(1)}` : 'not spawned';
-}
-
-function inventory() {
-  const items = {};
-  if (bot && bot.inventory) {
-    for (const it of bot.inventory.items()) items[it.name] = (items[it.name] || 0) + it.count;
-  }
-  return items;
-}
-
-function status() {
-  return {
-    agent: 'Nova',
-    bot: name,
-    connected: Boolean(bot && bot.entity),
-    server: `${HOST}:${PORT}`,
-    version: VERSION,
-    position: bot && bot.entity ? bot.entity.position : null,
-    health: bot ? bot.health : null,
-    food: bot ? bot.food : null,
-    players: Object.keys((bot && bot.players) || {}),
-    inventory: inventory(),
-    busy,
-    reconnects,
-    lastError,
-  };
-}
-
-function stopAll() {
-  try {
-    for (const k of ['forward', 'back', 'left', 'right', 'jump', 'sprint', 'sneak']) bot.setControlState(k, false);
-    if (bot.pathfinder) bot.pathfinder.stop();
-  } catch (e) {}
-}
-
-function dist(x, y, z) {
-  const p = bot.entity.position;
-  return Math.hypot(p.x - x, p.y - y, p.z - z);
-}
-
-function cell(x, y, z) {
-  return { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) };
-}
-
-function isAir(p) {
-  const b = bot.blockAt(p);
-  return !b || b.name === 'air' || b.name === 'cave_air' || b.name === 'water' || b.name === 'lava';
-}
-
-async function walkNear(p, reach = 2.5) {
-  if (dist(p.x, p.y, p.z) <= reach) return true;
-  const moves = new pf.Movements(bot);
-  bot.pathfinder.setMovements(moves);
-  bot.pathfinder.setGoal(new pf.goals.GoalNear(p.x, p.y, p.z, 2));
-  await new Promise((resolve) => {
-    const done = () => { clearTimeout(timer); bot.removeListener('goal_reached', done); resolve(); };
-    const timer = setTimeout(done, Math.min(ACTION_MS - 500, 10000));
-    bot.once('goal_reached', done);
-  });
-  return dist(p.x, p.y, p.z) <= 4;
-}
-
-function supportFor(target) {
-  const faces = [
-    { d: [0, -1, 0], v: { x: 0, y: 1, z: 0 } },
-    { d: [0, 1, 0], v: { x: 0, y: -1, z: 0 } },
-    { d: [1, 0, 0], v: { x: -1, y: 0, z: 0 } },
-    { d: [-1, 0, 0], v: { x: 1, y: 0, z: 0 } },
-    { d: [0, 0, 1], v: { x: 0, y: 0, z: -1 } },
-    { d: [0, 0, -1], v: { x: 0, y: 0, z: 1 } },
-  ];
-  for (const f of faces) {
-    const ref = bot.blockAt({ x: target.x + f.d[0], y: target.y + f.d[1], z: target.z + f.d[2] });
-    if (ref && ref.boundingBox === 'block') return { ref, face: f.v };
-  }
-  return null;
-}
-
-async function placeOne(target, itemName) {
-  if (!isAir(target)) return { cell: target, skipped: 'not empty' };
-  const item = bot.inventory.items().find((i) => i.name === itemName);
-  if (!item) throw new Error(`${itemName} is not in the inventory`);
-  if (!(await walkNear(target, 2.5))) return { cell: target, skipped: 'could not reach it' };
-  const support = supportFor(target);
-  if (!support) return { cell: target, skipped: 'no block to place against' };
-  await bot.equip(item, 'hand');
-  await bot.placeBlock(support.ref, support.face);
-  return { cell: target, placed: itemName };
-}
-
-function readBody(req) {
-  return new Promise((resolve) => {
-    let data = '';
-    req.on('data', (c) => { data += c; if (data.length > 1e6) req.destroy(); });
-    req.on('end', () => { try { resolve(data ? JSON.parse(data) : {}); } catch (e) { resolve(null); } });
-  });
-}
-
-const server = http.createServer(async (req, res) => {
-  const send = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
-  const url = new URL(req.url, 'http://x');
-  try {
-    if (req.method === 'GET' && url.pathname === '/status') return send(200, status());
-    if (req.method === 'GET' && url.pathname === '/inventory') return send(200, { inventory: inventory() });
-    if (req.method !== 'POST') return send(405, { error: 'use POST' });
-    const body = await readBody(req);
-    if (!body) return send(400, { error: 'bad json' });
-
-    switch (url.pathname) {
-      case '/chat': {
-        if (!body.text) return send(400, { error: 'text is required' });
-        if (!bot || !bot.entity) return send(409, { error: 'not connected to the server yet' });
-        bot.chat(String(body.text).slice(0, 250));
-        return send(200, { ok: true, said: String(body.text).slice(0, 250) });
-      }
-      case '/goto': {
-        const out = await withLock('goto', async () => {
-          const p = cell(body.x, body.y, body.z);
-          const arrived = await walkNear(p, 1.5);
-          return { ok: true, arrived, at: bot.entity.position, asked: p };
-        });
-        return send(200, out);
-      }
-      case '/look': {
-        const out = await withLock('look', async () => {
-          const p = bot.entity.position;
-          await bot.lookAt(p.offset(body.x - p.x, body.y - p.y, body.z - p.z), true);
-          return { ok: true };
-        });
-        return send(200, out);
-      }
-      case '/mine': {
-        const out = await withLock('mine', async () => {
-          const p = cell(body.x, body.y, body.z);
-          const block = bot.blockAt(p);
-          if (!block || block.name === 'air') return { ok: false, error: 'no block there' };
-          if (!(await walkNear(p, 3))) return { ok: false, error: 'could not reach that block', block: block.name };
-          await bot.dig(block);
-          return { ok: true, mined: block.name, at: p };
-        });
-        return send(200, out);
-      }
-      case '/place': {
-        const out = await withLock('place', async () => placeOne(cell(body.x, body.y, body.z), body.item));
-        return send(200, out);
-      }
-      case '/build': {
-        if (!Array.isArray(body.cells) || !body.cells.length) return send(400, { error: 'cells must be a non-empty list' });
-        if (body.cells.length > 64) return send(400, { error: 'at most 64 cells per call' });
-        const out = await withLock('build', async () => {
-          const done = [];
-          for (const c of body.cells) {
-            try { done.push(await placeOne(cell(c.x, c.y, c.z), body.item)); }
-            catch (e) { done.push({ cell: c, error: e.message }); break; }
-          }
-          return { ok: true, results: done };
-        });
-        return send(200, out);
-      }
-      case '/follow': {
-        const target = bot && bot.players[body.player] && bot.players[body.player].entity;
-        if (!target) return send(404, { error: 'player not found, or not in sight' });
-        bot.pathfinder.setMovements(new pf.Movements(bot));
-        bot.pathfinder.setGoal(new pf.goals.GoalFollow(target, 2), true);
-        return send(200, { ok: true, following: body.player });
-      }
-      case '/stop':
-        stopAll();
-        return send(200, { ok: true, stopped: true });
-      case '/quit':
-        quitting = true;
-        if (bot) bot.quit();
-        return send(200, { ok: true, left: true });
-      default:
-        return send(404, { error: 'unknown path' });
+// ------------------------------------------------------------------
+// PUTER WORKER MODE
+// ------------------------------------------------------------------
+if (!isNode) {
+  // Puter workers: one fetch handler, no npm packages, no long sockets.
+  // Puter calls the handler by name, and the name differs between their
+  // examples, so the same function is published under the common names.
+  const handler = async function (req) {
+    const url = new URL(req.url, 'http://x');
+    const method = req.method || 'GET';
+    let answer;
+    if (method === 'GET' && (url.pathname === '/status' || url.pathname === '/')) {
+      answer = await relay('GET', '/status');
+    } else {
+      let body = null;
+      try { body = await req.json(); } catch (e) { body = null; }
+      answer = await relay('POST', url.pathname, body || {});
     }
-  } catch (e) {
-    return send(500, { error: e.message });
-  }
-});
+    return new Response(JSON.stringify(answer), { headers: { 'content-type': 'application/json' } });
+  };
+  globalThis.router = handler;
+  globalThis.onRequest = handler;
+  globalThis.handleRequest = handler;
+}
 
-connect();
-server.listen(controlPort, () => console.log(`[${name}] control panel on http://localhost:${controlPort}`));
+// ------------------------------------------------------------------
+// NODE MODE: the real bot
+// ------------------------------------------------------------------
+if (isNode) {
+  const http = require('http');
+  const mineflayer = require('mineflayer');
+  const pf = require('mineflayer-pathfinder');
+
+  const name = process.argv[2] || CONFIG.botName;
+  const portArg = process.argv.find((a) => a.startsWith('--port='));
+  const controlPort = Number(portArg ? portArg.split('=')[1] : CONFIG.controlPort);
+  const HOST = CONFIG.host;
+  const PORT = CONFIG.port;
+  const VERSION = CONFIG.version;
+  const AUTH = CONFIG.auth;
+  const ACTION_MS = CONFIG.actionMs;
+
+  let bot = null;
+  let lastError = null;
+  let busy = null;
+  let reconnects = 0;
+  let quitting = false;
+
+  // One action at a time, with a hard time limit.
+  async function withLock(label, fn) {
+    if (busy) throw new Error(`busy with ${busy}. Wait, or POST /stop first.`);
+    if (!bot || !bot.entity) throw new Error('not connected to the server yet');
+    busy = label;
+    try {
+      return await Promise.race([
+        fn(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} took longer than ${ACTION_MS} ms`)), ACTION_MS)),
+      ]);
+    } finally {
+      busy = null;
+    }
+  }
+
+  function connect() {
+    bot = mineflayer.createBot({ host: HOST, port: PORT, username: name, version: VERSION, auth: AUTH });
+    bot.loadPlugin(pf.pathfinder);
+
+    bot.once('spawn', () => {
+      reconnects = 0;
+      lastError = null;
+      console.log(`[${name}] spawned at ${pos()}`);
+    });
+    bot.on('kicked', (r) => { lastError = 'kicked: ' + JSON.stringify(r); console.log(`[${name}]`, lastError); });
+    bot.on('error', (e) => { lastError = e.message; console.log(`[${name}] error:`, e.message); });
+    bot.on('end', (r) => {
+      lastError = lastError || ('end: ' + r);
+      console.log(`[${name}] connection ended`, r);
+      if (quitting) return;
+      if (reconnects >= 5) { lastError = 'gave up after 5 reconnects. Check host and port in CONFIG.'; return; }
+      reconnects++;
+      const wait = Math.min(30000, 2000 * reconnects);
+      console.log(`[${name}] reconnecting in ${wait} ms (try ${reconnects})`);
+      setTimeout(connect, wait);
+    });
+  }
+
+  function pos() {
+    const p = bot && bot.entity && bot.entity.position;
+    return p ? `${p.x.toFixed(1)}, ${p.y.toFixed(1)}, ${p.z.toFixed(1)}` : 'not spawned';
+  }
+
+  function inventory() {
+    const items = {};
+    if (bot && bot.inventory) {
+      for (const it of bot.inventory.items()) items[it.name] = (items[it.name] || 0) + it.count;
+    }
+    return items;
+  }
+
+  function status() {
+    return {
+      ok: true,
+      mode: 'node-bot',
+      agent: 'Nova',
+      bot: name,
+      connected: Boolean(bot && bot.entity),
+      server: `${HOST}:${PORT}`,
+      version: VERSION,
+      position: bot && bot.entity ? bot.entity.position : null,
+      health: bot ? bot.health : null,
+      food: bot ? bot.food : null,
+      players: Object.keys((bot && bot.players) || {}),
+      inventory: inventory(),
+      busy,
+      reconnects,
+      lastError,
+    };
+  }
+
+  function stopAll() {
+    try {
+      for (const k of ['forward', 'back', 'left', 'right', 'jump', 'sprint', 'sneak']) bot.setControlState(k, false);
+      if (bot.pathfinder) bot.pathfinder.stop();
+    } catch (e) { /* nothing to stop */ }
+  }
+
+  function dist(x, y, z) {
+    const p = bot.entity.position;
+    return Math.hypot(p.x - x, p.y - y, p.z - z);
+  }
+
+  function cell(x, y, z) {
+    return { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) };
+  }
+
+  function isAir(p) {
+    const b = bot.blockAt(p);
+    return !b || b.name === 'air' || b.name === 'cave_air' || b.name === 'water' || b.name === 'lava';
+  }
+
+  async function walkNear(p, reach) {
+    if (dist(p.x, p.y, p.z) <= reach) return true;
+    bot.pathfinder.setMovements(new pf.Movements(bot));
+    bot.pathfinder.setGoal(new pf.goals.GoalNear(p.x, p.y, p.z, 2));
+    await new Promise((resolve) => {
+      const done = () => { clearTimeout(timer); bot.removeListener('goal_reached', done); resolve(); };
+      const timer = setTimeout(done, Math.min(ACTION_MS - 500, 10000));
+      bot.once('goal_reached', done);
+    });
+    return dist(p.x, p.y, p.z) <= 4;
+  }
+
+  // A solid neighbour to place against, and the face that points at the cell.
+  function supportFor(target) {
+    const faces = [
+      { d: [0, -1, 0], v: { x: 0, y: 1, z: 0 } },
+      { d: [0, 1, 0], v: { x: 0, y: -1, z: 0 } },
+      { d: [1, 0, 0], v: { x: -1, y: 0, z: 0 } },
+      { d: [-1, 0, 0], v: { x: 1, y: 0, z: 0 } },
+      { d: [0, 0, 1], v: { x: 0, y: 0, z: -1 } },
+      { d: [0, 0, -1], v: { x: 0, y: 0, z: 1 } },
+    ];
+    for (const f of faces) {
+      const ref = bot.blockAt({ x: target.x + f.d[0], y: target.y + f.d[1], z: target.z + f.d[2] });
+      if (ref && ref.boundingBox === 'block') return { ref, face: f.v };
+    }
+    return null;
+  }
+
+  async function placeOne(target, itemName) {
+    if (!isAir(target)) return { cell: target, skipped: 'not empty' };
+    const item = bot.inventory.items().find((i) => i.name === itemName);
+    if (!item) throw new Error(`${itemName} is not in the inventory`);
+    if (!(await walkNear(target, 2.5))) return { cell: target, skipped: 'could not reach it' };
+    const support = supportFor(target);
+    if (!support) return { cell: target, skipped: 'no block to place against' };
+    await bot.equip(item, 'hand');
+    await bot.placeBlock(support.ref, support.face);
+    return { cell: target, placed: itemName };
+  }
+
+  function readBody(req) {
+    return new Promise((resolve) => {
+      let data = '';
+      req.on('data', (c) => { data += c; if (data.length > 1e6) req.destroy(); });
+      req.on('end', () => { try { resolve(data ? JSON.parse(data) : {}); } catch (e) { resolve(null); } });
+    });
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const send = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
+    const url = new URL(req.url, 'http://x');
+    try {
+      if (req.method === 'GET' && (url.pathname === '/status' || url.pathname === '/')) return send(200, status());
+      if (req.method === 'GET' && url.pathname === '/inventory') return send(200, { ok: true, inventory: inventory() });
+      if (req.method !== 'POST') return send(405, { error: 'use POST' });
+      const body = await readBody(req);
+      if (!body) return send(400, { error: 'bad json' });
+
+      switch (url.pathname) {
+        case '/chat': {
+          if (!body.text) return send(400, { error: 'text is required' });
+          if (!bot || !bot.entity) return send(409, { error: 'not connected to the server yet' });
+          bot.chat(String(body.text).slice(0, 250));
+          return send(200, { ok: true, said: String(body.text).slice(0, 250) });
+        }
+        case '/goto': {
+          const out = await withLock('goto', async () => {
+            const p = cell(body.x, body.y, body.z);
+            const arrived = await walkNear(p, 1.5);
+            return { ok: true, arrived, at: bot.entity.position, asked: p };
+          });
+          return send(200, out);
+        }
+        case '/look': {
+          const out = await withLock('look', async () => {
+            const p = bot.entity.position;
+            await bot.lookAt(p.offset(body.x - p.x, body.y - p.y, body.z - p.z), true);
+            return { ok: true };
+          });
+          return send(200, out);
+        }
+        case '/mine': {
+          const out = await withLock('mine', async () => {
+            const p = cell(body.x, body.y, body.z);
+            const block = bot.blockAt(p);
+            if (!block || block.name === 'air') return { ok: false, error: 'no block there' };
+            if (!(await walkNear(p, 3))) return { ok: false, error: 'could not reach that block', block: block.name };
+            await bot.dig(block);
+            return { ok: true, mined: block.name, at: p };
+          });
+          return send(200, out);
+        }
+        case '/place': {
+          const out = await withLock('place', async () => placeOne(cell(body.x, body.y, body.z), body.item));
+          return send(200, out);
+        }
+        case '/build': {
+          if (!Array.isArray(body.cells) || !body.cells.length) return send(400, { error: 'cells must be a non-empty list' });
+          if (body.cells.length > 64) return send(400, { error: 'at most 64 cells per call' });
+          const out = await withLock('build', async () => {
+            const done = [];
+            for (const c of body.cells) {
+              try { done.push(await placeOne(cell(c.x, c.y, c.z), body.item)); }
+              catch (e) { done.push({ cell: c, error: e.message }); break; }
+            }
+            return { ok: true, results: done };
+          });
+          return send(200, out);
+        }
+        case '/follow': {
+          const target = bot && bot.players[body.player] && bot.players[body.player].entity;
+          if (!target) return send(404, { error: 'player not found, or not in sight' });
+          bot.pathfinder.setMovements(new pf.Movements(bot));
+          bot.pathfinder.setGoal(new pf.goals.GoalFollow(target, 2), true);
+          return send(200, { ok: true, following: body.player });
+        }
+        case '/stop':
+          stopAll();
+          return send(200, { ok: true, stopped: true });
+        case '/quit':
+          quitting = true;
+          if (bot) bot.quit();
+          return send(200, { ok: true, left: true });
+        default:
+          return send(404, { error: 'unknown path' });
+      }
+    } catch (e) {
+      return send(500, { error: e.message });
+    }
+  });
+
+  connect();
+  server.listen(controlPort, () => console.log(`[${name}] control panel on http://localhost:${controlPort}, bot for ${HOST}:${PORT}`));
+}
