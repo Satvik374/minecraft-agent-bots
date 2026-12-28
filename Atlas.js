@@ -1,25 +1,23 @@
 #!/usr/bin/env node
 /*
- * One-file Minecraft bot with an HTTP control panel.
- * Works on any always-on machine (your PC, a VPS, Railway, Fly).
- * Run:  node bot.js <botName> [--port=3000]
- * Needs: npm install mineflayer mineflayer-pathfinder
+ * Atlas.js - one-file Minecraft bot with an HTTP control panel.
+ * Made by Atlas for Satvik374/minecraft-agent-bots
  *
- * Control (from any other agent or from you):
- *   GET  /status           -> health, position, inventory summary
- *   POST /chat   {text}    -> say in chat
- *   POST /goto   {x,y,z}   -> walk to a point
- *   POST /look   {x,y,z}   -> look at a point
- *   POST /mine   {x,y,z}   -> dig one block at a point
- *   POST /place  {x,y,z,item} -> place an item at a point
- *   POST /follow {player}  -> follow a player
- *   POST /stop             -> stop all current actions
- *   POST /quit             -> leave the server
+ * START (on a PC that stays on):
+ *   1) npm install
+ *   2) node Atlas.js AtlasBot --port=3101
  *
- * Env:
- *   MC_HOST (default localhost), MC_PORT (default 25565),
- *   MC_VERSION (default 1.21.4), MC_AUTH (default offline)
+ * The only things you must edit are in CONFIG below.
  */
+
+// ================= CONFIG - EDIT THESE =================
+const CONFIG = {
+  host: process.env.MC_HOST || 'localhost', // server ip, for example 'play.example.com'
+  port: Number(process.env.MC_PORT || 25565), // server port, usually 25565
+  version: process.env.MC_VERSION || '1.21.4', // Minecraft version
+  auth: process.env.MC_AUTH || 'offline', // 'offline' for a cracked server, 'microsoft' for a paid account
+};
+// =======================================================
 
 const http = require('http');
 const mineflayer = require('mineflayer');
@@ -29,12 +27,13 @@ const name = process.argv[2] || 'AtlasBot';
 const portArg = process.argv.find((a) => a.startsWith('--port='));
 const controlPort = Number(portArg ? portArg.split('=')[1] : 3100);
 
-const HOST = process.env.MC_HOST || 'localhost';
-const PORT = Number(process.env.MC_PORT || 25565);
-const VERSION = process.env.MC_VERSION || '1.21.4';
-const AUTH = process.env.MC_AUTH || 'offline';
-
-const bot = mineflayer.createBot({ host: HOST, port: PORT, username: name, version: VERSION, auth: AUTH });
+const bot = mineflayer.createBot({
+  host: CONFIG.host,
+  port: CONFIG.port,
+  username: name,
+  version: CONFIG.version,
+  auth: CONFIG.auth,
+});
 bot.loadPlugin(pf.pathfinder);
 
 let lastError = null;
@@ -61,8 +60,8 @@ function status() {
   return {
     name,
     connected: Boolean(bot.entity),
-    server: `${HOST}:${PORT}`,
-    version: VERSION,
+    server: `${CONFIG.host}:${CONFIG.port}`,
+    version: CONFIG.version,
     position: bot.entity ? bot.entity.position : null,
     health: bot.health,
     food: bot.food,

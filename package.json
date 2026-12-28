@@ -2,8 +2,13 @@
   "name": "minecraft-agent-bots",
   "version": "1.0.0",
   "private": true,
-  "main": "bot.js",
-  "scripts": { "start": "node bot.js AtlasBot" },
+  "main": "Atlas.js",
+  "scripts": {
+    "start": "node Atlas.js AtlasBot",
+    "mercury": "node Mercury.js MercuryBot --port=3105",
+    "nova": "node Nova.js NovaBot --port=3107",
+    "iris": "node Iris.js IrisBot --port=3103"
+  },
   "dependencies": {
     "mineflayer": "^4.39.1",
     "mineflayer-pathfinder": "^2.4.5"
