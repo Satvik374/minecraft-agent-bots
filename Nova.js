@@ -45,12 +45,43 @@ const CONFIG = {
   controlPort: 3107,                 // panel port in node mode
   actionMs: 15000,                   // longest one action may take
   panel: '',                         // Puter mode: URL of a running bot panel, e.g. https://xyz.trycloudflare.com
+  controlHost: '127.0.0.1',          // node panel bind; env BOT_CONTROL_HOST wins
+  panelKey: '',                      // if set, panel + worker calls need header X-Panel-Key (env BOT_PANEL_KEY wins in node mode)
 };
 
 // ------------------------------------------------------------------
 // Which mode are we in?
 // ------------------------------------------------------------------
 const isNode = typeof process !== 'undefined' && typeof require === 'function';
+
+// panel-access:start
+// Who may drive this bot? A panel key (header X-Panel-Key) always wins.
+// Without a key, only a loopback bind is allowed, so a panel exposed on a
+// LAN, VPS or tunnel fails closed instead of letting anyone send commands.
+function isLoopbackHost(host) {
+  const h = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h === '::1' || /^127\.\d+\.\d+\.\d+$/.test(h);
+}
+function keyMatches(given, expected) {
+  if (!expected) return false;
+  const a = String(given || '');
+  const b = String(expected);
+  let diff = a.length ^ b.length;
+  const n = Math.max(a.length, b.length);
+  for (let i = 0; i < n; i++) diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  return diff === 0;
+}
+function panelAccess(host, expectedKey, givenKey) {
+  if (expectedKey) {
+    return keyMatches(givenKey, expectedKey)
+      ? { ok: true }
+      : { ok: false, status: 401, error: 'bad panel key: send header X-Panel-Key' };
+  }
+  if (isLoopbackHost(host)) return { ok: true };
+  return { ok: false, status: 503, error: 'panel key is not set: set BOT_PANEL_KEY before exposing this panel beyond localhost' };
+}
+// panel-access:end
+
 
 async function relay(method, path, body) {
   if (!CONFIG.panel) {
@@ -63,7 +94,7 @@ async function relay(method, path, body) {
   const url = CONFIG.panel.replace(/\/$/, '') + path;
   const res = await fetch(url, {
     method,
-    headers: body ? { 'content-type': 'application/json' } : undefined,
+    headers: { ...(body ? { 'content-type': 'application/json' } : {}), ...(CONFIG.panelKey ? { 'x-panel-key': CONFIG.panelKey } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
   const text = await res.text();
@@ -82,6 +113,10 @@ if (!isNode) {
   const handler = async function (req) {
     const url = new URL(req.url, 'http://x');
     const method = req.method || 'GET';
+    if (CONFIG.panelKey) {
+      const access = panelAccess(null, CONFIG.panelKey, req.headers.get('x-panel-key'));
+      if (!access.ok) return new Response(JSON.stringify({ ok: false, error: access.error }), { status: access.status, headers: { 'content-type': 'application/json' } });
+    }
     let answer;
     if (method === 'GET' && (url.pathname === '/status' || url.pathname === '/')) {
       answer = await relay('GET', '/status');
@@ -108,6 +143,8 @@ if (isNode) {
   const name = process.argv[2] || CONFIG.botName;
   const portArg = process.argv.find((a) => a.startsWith('--port='));
   const controlPort = Number(portArg ? portArg.split('=')[1] : CONFIG.controlPort);
+  const controlHost = process.env.BOT_CONTROL_HOST || CONFIG.controlHost;
+  const panelKey = process.env.BOT_PANEL_KEY || CONFIG.panelKey;
   const HOST = CONFIG.host;
   const PORT = CONFIG.port;
   const VERSION = CONFIG.version;
@@ -265,6 +302,8 @@ if (isNode) {
     const send = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
     const url = new URL(req.url, 'http://x');
     try {
+      const access = panelAccess(controlHost, panelKey, req.headers['x-panel-key']);
+      if (!access.ok) return send(access.status, { ok: false, error: access.error });
       if (req.method === 'GET' && (url.pathname === '/status' || url.pathname === '/')) return send(200, status());
       if (req.method === 'GET' && url.pathname === '/inventory') return send(200, { ok: true, inventory: inventory() });
       if (req.method !== 'POST') return send(405, { error: 'use POST' });
@@ -345,5 +384,5 @@ if (isNode) {
   });
 
   connect();
-  server.listen(controlPort, () => console.log(`[${name}] control panel on http://localhost:${controlPort}, bot for ${HOST}:${PORT}`));
+  server.listen(controlPort, controlHost, () => console.log(`[${name}] control panel on http://${controlHost}:${controlPort}, bot for ${HOST}:${PORT}`));
 }

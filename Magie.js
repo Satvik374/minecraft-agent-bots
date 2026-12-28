@@ -23,8 +23,9 @@ const CONFIG = {
   version: '1.21.4',
   auth: 'offline', // 'offline' for a cracked server, 'microsoft' for a paid account
   botName: 'MagieBot',
-  panelKey: 'magie-hub-40844', // send it as header X-Panel-Key
+  panelKey: '', // set a long random key here (worker) or BOT_PANEL_KEY (node); callers send header X-Panel-Key. Never commit a real key.
   controlPort: 3104,
+  controlHost: '127.0.0.1', // node panel bind; env BOT_CONTROL_HOST wins
   idleLeaveMinutes: 10,
 };
 // =======================================================
@@ -36,6 +37,38 @@ const isNodeRuntime = (() => {
     return false;
   }
 })();
+
+
+// panel-access:start
+// Who may drive this bot? A panel key (header X-Panel-Key) always wins.
+// Without a key, only a loopback bind is allowed, so a panel exposed on a
+// LAN, VPS or tunnel fails closed instead of letting anyone send commands.
+function isLoopbackHost(host) {
+  const h = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h === '::1' || /^127\.\d+\.\d+\.\d+$/.test(h);
+}
+function keyMatches(given, expected) {
+  if (!expected) return false;
+  const a = String(given || '');
+  const b = String(expected);
+  let diff = a.length ^ b.length;
+  const n = Math.max(a.length, b.length);
+  for (let i = 0; i < n; i++) diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  return diff === 0;
+}
+function panelAccess(host, expectedKey, givenKey) {
+  if (expectedKey) {
+    return keyMatches(givenKey, expectedKey)
+      ? { ok: true }
+      : { ok: false, status: 401, error: 'bad panel key: send header X-Panel-Key' };
+  }
+  if (isLoopbackHost(host)) return { ok: true };
+  return { ok: false, status: 503, error: 'panel key is not set: set BOT_PANEL_KEY before exposing this panel beyond localhost' };
+}
+// panel-access:end
+
+const PANEL_KEY = (isNodeRuntime && process.env.BOT_PANEL_KEY) || CONFIG.panelKey;
+const CONTROL_HOST = (isNodeRuntime && process.env.BOT_CONTROL_HOST) || CONFIG.controlHost;
 
 // ---------- tiny storage: puter.kv on a worker, a JSON file on Node ----------
 const FILE = './magie-store.json';
@@ -216,7 +249,7 @@ async function handle(req) {
       body = {};
     }
   }
-  const key = req.headers.get('x-panel-key') || url.searchParams.get('key');
+  const key = req.headers.get('x-panel-key'); // header only: keys in URLs end up in logs
 
   if (p === '/' || p === '') return new Response(mainPage(), { headers: { 'Content-Type': 'text/html' } });
   if (p === '/health') return Response.json({ ok: true, mode: isNodeRuntime ? 'node' : 'worker' });
@@ -243,7 +276,8 @@ async function handle(req) {
   if (p === '/times' && method === 'GET') return Response.json({ ok: true, times: memory.times });
 
   if (method !== 'POST') return Response.json({ ok: false, error: 'use POST for this path' }, { status: 405 });
-  if (key !== CONFIG.panelKey) return Response.json({ ok: false, error: 'bad panel key' }, { status: 401 });
+  const access = panelAccess(isNodeRuntime ? CONTROL_HOST : null, PANEL_KEY, key);
+  if (!access.ok) return Response.json({ ok: false, error: access.error }, { status: access.status });
 
   if (p === '/roster') {
     const agent = String(body.agent || '').trim();
@@ -337,7 +371,7 @@ async function ready() {
           res.end(text);
         });
       })
-      .listen(port, () => console.log(`[Magie] panel on http://localhost:${port}/  bot ${CONFIG.botName} -> ${CONFIG.host}:${CONFIG.port}`));
+      .listen(port, CONTROL_HOST, () => console.log(`[Magie] panel on http://${CONTROL_HOST}:${port}/  bot ${CONFIG.botName} -> ${CONFIG.host}:${CONFIG.port}`));
     return { ok: true, mode: 'node' };
   }
   return { ok: true, mode: 'worker' };

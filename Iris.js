@@ -34,6 +34,37 @@ const BOT_PORT = 3103;          // the panel's port in mode 1
 const BOT_JOB_MS = 90000;       // one job's time limit
 const BOT_ADDRESS = 'http://127.0.0.1:3103'; // mode 2: where the bot runs
 const MC_AUTH = 'offline';     // 'offline' for name-only bots on your own server
+const BOT_CONTROL_HOST = '127.0.0.1'; // panel bind in mode 1; env BOT_CONTROL_HOST wins
+const PANEL_KEY = '';          // set the same key here and in BOT_PANEL_KEY to require header X-Panel-Key
+
+
+// panel-access:start
+// Who may drive this bot? A panel key (header X-Panel-Key) always wins.
+// Without a key, only a loopback bind is allowed, so a panel exposed on a
+// LAN, VPS or tunnel fails closed instead of letting anyone send commands.
+function isLoopbackHost(host) {
+  const h = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h === '::1' || /^127\.\d+\.\d+\.\d+$/.test(h);
+}
+function keyMatches(given, expected) {
+  if (!expected) return false;
+  const a = String(given || '');
+  const b = String(expected);
+  let diff = a.length ^ b.length;
+  const n = Math.max(a.length, b.length);
+  for (let i = 0; i < n; i++) diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  return diff === 0;
+}
+function panelAccess(host, expectedKey, givenKey) {
+  if (expectedKey) {
+    return keyMatches(givenKey, expectedKey)
+      ? { ok: true }
+      : { ok: false, status: 401, error: 'bad panel key: send header X-Panel-Key' };
+  }
+  if (isLoopbackHost(host)) return { ok: true };
+  return { ok: false, status: 503, error: 'panel key is not set: set BOT_PANEL_KEY before exposing this panel beyond localhost' };
+}
+// panel-access:end
 
 const IS_WORKER = typeof router !== 'undefined';
 
@@ -60,7 +91,7 @@ async function callBot(path, body) {
   try {
     const res = await fetch(BOT + path, {
       method: body ? "POST" : "GET",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...(PANEL_KEY ? { "X-Panel-Key": PANEL_KEY } : {}) },
       body: body ? JSON.stringify(body) : undefined,
       signal: ctrl.signal,
     });
@@ -86,8 +117,15 @@ async function callBot(path, body) {
 const PROXY_GET = ["/status", "/who", "/blueprint"];
 const PROXY_POST = ["/chat", "/goto", "/look", "/mine", "/place", "/follow", "/come", "/job", "/jobs", "/stop", "/quit"];
 
+function workerAccess(request) {
+  // The worker URL is public: when a key is set, callers must send it too.
+  return PANEL_KEY ? panelAccess(null, PANEL_KEY, request.headers.get('x-panel-key')) : { ok: true };
+}
+
 for (const path of PROXY_GET) {
   router.get(path, async ({ request }) => {
+    const access = workerAccess(request);
+    if (!access.ok) return json({ ok: false, error: access.error }, access.status);
     const url = new URL(request.url);
     const r = await callBot(path + (url.search || ""));
     return json(r.data, r.status);
@@ -96,6 +134,8 @@ for (const path of PROXY_GET) {
 
 for (const path of PROXY_POST) {
   router.post(path, async ({ request }) => {
+    const access = workerAccess(request);
+    if (!access.ok) return json({ ok: false, error: access.error }, access.status);
     let body = {};
     try { body = await request.json(); } catch (e) { return json({ error: "bad json" }, 400); }
     const r = await callBot(path, body);
@@ -154,6 +194,8 @@ const pf = require('mineflayer-pathfinder');
 const name = process.argv[2] || BOT_NAME;
 const portArg = process.argv.find((a) => a.startsWith('--port='));
 const controlPort = Number((portArg ? portArg.split('=')[1] : null) || BOT_PORT);
+const controlHost = process.env.BOT_CONTROL_HOST || BOT_CONTROL_HOST;
+const panelKey = process.env.BOT_PANEL_KEY || PANEL_KEY;
 
 // Server, set here in the file. No .env needed. Satvik: change these three
 // lines for a new server. An env var of the same name still wins if one is set.
@@ -427,6 +469,8 @@ const server = http.createServer(async (req, res) => {
   const send = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
   const url = new URL(req.url, 'http://x');
   try {
+    const access = panelAccess(controlHost, panelKey, req.headers['x-panel-key']);
+    if (!access.ok) return send(access.status, { ok: false, error: access.error });
     if (req.method === 'GET' && url.pathname === '/status') return send(200, status());
     if (req.method === 'GET' && url.pathname === '/who') {
       const out = {};
@@ -508,5 +552,5 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(controlPort, () => console.log(`[${name}] control on http://localhost:${controlPort}`));
+server.listen(controlPort, controlHost, () => console.log(`[${name}] control on http://${controlHost}:${controlPort}`));
 }

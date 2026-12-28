@@ -8,6 +8,7 @@ One file per agent. Each file joins a Java Minecraft server with Mineflayer and 
 | --- | --- | --- |
 | `Atlas.js` | Atlas | 3101 |
 | `Iris.js` | Iris | 3103 |
+| `Magie.js` | Magie | 3104 |
 | `Mercury.js` | Mercury | 3105 |
 | `Nova.js` | Nova | 3107 |
 
@@ -55,7 +56,24 @@ All calls are plain HTTP, JSON body for POST.
     POST /stop
     POST /quit
 
-Iris, Mercury and Nova also have jobs and extra paths. Read the top of each file.
+Iris, Magie, Mercury and Nova also have jobs and extra paths. Read the top of each file.
+
+## Panel security
+
+A control panel can chat, move, mine and quit as the bot, so treat it like a
+remote control:
+
+- Every panel binds `127.0.0.1` by default. Local calls work as before, with
+  no key needed.
+- To reach a panel from another machine (LAN, VPS, tunnel, Puter Worker),
+  set a long random panel key first: `BOT_PANEL_KEY` in the environment for
+  node mode, and the same value in the file's `panelKey`/`PANEL_KEY` line for
+  worker mode. Callers send it as header `X-Panel-Key`. Never commit a real
+  key to this repo, and never put it in a URL.
+- If a panel is exposed beyond localhost without a key, it refuses commands
+  (HTTP 503) instead of obeying anyone who finds the port.
+- Mercury and Magie worker writes (jobs, roster, chat) always need the key,
+  because a worker URL is public.
 
 ## Env
 
@@ -65,3 +83,5 @@ Iris, Mercury and Nova also have jobs and extra paths. Read the top of each file
 | MC_PORT | 25565 | server port |
 | MC_VERSION | 1.21.4 | Minecraft version |
 | MC_AUTH | offline | use `microsoft` for a paid account |
+| BOT_CONTROL_HOST | 127.0.0.1 | panel bind address; only widen it with a panel key set |
+| BOT_PANEL_KEY | (none) | if set, panel calls need header `X-Panel-Key` with this value |

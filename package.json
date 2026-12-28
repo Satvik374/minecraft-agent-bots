@@ -7,7 +7,9 @@
     "start": "node Atlas.js AtlasBot",
     "mercury": "node Mercury.js MercuryBot --port=3105",
     "nova": "node Nova.js NovaBot --port=3107",
-    "iris": "node Iris.js IrisBot --port=3103"
+    "iris": "node Iris.js IrisBot --port=3103",
+    "magie": "node Magie.js MagieBot --port=3104",
+    "test": "node --test tests/panel-access.test.js"
   },
   "dependencies": {
     "mineflayer": "^4.39.1",

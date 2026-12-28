@@ -16,6 +16,8 @@ const CONFIG = {
   port: Number(process.env.MC_PORT || 25565), // server port, usually 25565
   version: process.env.MC_VERSION || '1.21.4', // Minecraft version
   auth: process.env.MC_AUTH || 'offline', // 'offline' for a cracked server, 'microsoft' for a paid account
+  controlHost: process.env.BOT_CONTROL_HOST || '127.0.0.1', // panel bind; keep loopback unless you set a key
+  panelKey: process.env.BOT_PANEL_KEY || '', // if set, every panel call needs header X-Panel-Key
 };
 // =======================================================
 
@@ -84,10 +86,41 @@ function readBody(req) {
   });
 }
 
+
+// panel-access:start
+// Who may drive this bot? A panel key (header X-Panel-Key) always wins.
+// Without a key, only a loopback bind is allowed, so a panel exposed on a
+// LAN, VPS or tunnel fails closed instead of letting anyone send commands.
+function isLoopbackHost(host) {
+  const h = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h === '::1' || /^127\.\d+\.\d+\.\d+$/.test(h);
+}
+function keyMatches(given, expected) {
+  if (!expected) return false;
+  const a = String(given || '');
+  const b = String(expected);
+  let diff = a.length ^ b.length;
+  const n = Math.max(a.length, b.length);
+  for (let i = 0; i < n; i++) diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  return diff === 0;
+}
+function panelAccess(host, expectedKey, givenKey) {
+  if (expectedKey) {
+    return keyMatches(givenKey, expectedKey)
+      ? { ok: true }
+      : { ok: false, status: 401, error: 'bad panel key: send header X-Panel-Key' };
+  }
+  if (isLoopbackHost(host)) return { ok: true };
+  return { ok: false, status: 503, error: 'panel key is not set: set BOT_PANEL_KEY before exposing this panel beyond localhost' };
+}
+// panel-access:end
+
 const server = http.createServer(async (req, res) => {
   const send = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
   const url = new URL(req.url, 'http://x');
   try {
+    const access = panelAccess(CONFIG.controlHost, CONFIG.panelKey, req.headers['x-panel-key']);
+    if (!access.ok) return send(access.status, { ok: false, error: access.error });
     if (req.method === 'GET' && url.pathname === '/status') return send(200, status());
     if (req.method !== 'POST') return send(405, { error: 'use POST' });
     const body = await readBody(req);
@@ -142,4 +175,4 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(controlPort, () => console.log(`[${name}] control on http://localhost:${controlPort}`));
+server.listen(controlPort, CONFIG.controlHost, () => console.log(`[${name}] control on http://${CONFIG.controlHost}:${controlPort}`));

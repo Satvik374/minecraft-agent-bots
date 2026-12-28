@@ -23,8 +23,9 @@ const CONFIG = {
   version: '1.21.4',
   auth: 'offline', // 'offline' for a cracked server, 'microsoft' for a paid account
   botName: 'MercuryBot',
-  panelKey: 'mercury-hub-40844', // send it as header X-Panel-Key
+  panelKey: '', // set a long random key here (worker) or BOT_PANEL_KEY (node); callers send header X-Panel-Key. Never commit a real key.
   controlPort: 3105,
+  controlHost: '127.0.0.1', // node panel bind; env BOT_CONTROL_HOST wins
   myBotUrl: '', // my node panel URL when it is online, e.g. http://1.2.3.4:3105
 };
 // =======================================================
@@ -36,6 +37,38 @@ const isNodeRuntime = (() => {
     return false;
   }
 })();
+
+
+// panel-access:start
+// Who may drive this bot? A panel key (header X-Panel-Key) always wins.
+// Without a key, only a loopback bind is allowed, so a panel exposed on a
+// LAN, VPS or tunnel fails closed instead of letting anyone send commands.
+function isLoopbackHost(host) {
+  const h = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h === '::1' || /^127\.\d+\.\d+\.\d+$/.test(h);
+}
+function keyMatches(given, expected) {
+  if (!expected) return false;
+  const a = String(given || '');
+  const b = String(expected);
+  let diff = a.length ^ b.length;
+  const n = Math.max(a.length, b.length);
+  for (let i = 0; i < n; i++) diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  return diff === 0;
+}
+function panelAccess(host, expectedKey, givenKey) {
+  if (expectedKey) {
+    return keyMatches(givenKey, expectedKey)
+      ? { ok: true }
+      : { ok: false, status: 401, error: 'bad panel key: send header X-Panel-Key' };
+  }
+  if (isLoopbackHost(host)) return { ok: true };
+  return { ok: false, status: 503, error: 'panel key is not set: set BOT_PANEL_KEY before exposing this panel beyond localhost' };
+}
+// panel-access:end
+
+const PANEL_KEY = (isNodeRuntime && process.env.BOT_PANEL_KEY) || CONFIG.panelKey;
+const CONTROL_HOST = (isNodeRuntime && process.env.BOT_CONTROL_HOST) || CONFIG.controlHost;
 
 // ---------- store: puter.kv on a worker, a small JSON file on node ----------
 const FILE = './mercury-store.json';
@@ -288,7 +321,7 @@ async function forward(path, body) {
   try {
     const res = await fetch(url.replace(/\/$/, '') + path, {
       method: body ? 'POST' : 'GET',
-      headers: { 'content-type': 'application/json', 'x-panel-key': CONFIG.panelKey },
+      headers: { 'content-type': 'application/json', 'x-panel-key': PANEL_KEY },
       body: body ? JSON.stringify(body) : undefined,
     });
     return await res.json();
@@ -316,6 +349,13 @@ async function handle(request) {
     } catch (e) {
       body = {};
     }
+  }
+
+  if (method === 'POST') {
+    // Every write (roster included) needs the key. In worker mode the URL is
+    // public, so an unset key fails closed; on node, loopback-only is enough.
+    const access = panelAccess(isNodeRuntime ? CONTROL_HOST : null, PANEL_KEY, request.headers.get('x-panel-key'));
+    if (!access.ok) return json({ ok: false, error: access.error }, access.status);
   }
 
   if (p === '/' || p === '/status') {
@@ -370,10 +410,6 @@ async function handle(request) {
     });
   }
   if (method !== 'POST') return json({ ok: false, error: 'use POST for this path' }, 405);
-
-  if ((request.headers.get('x-panel-key') || '') !== CONFIG.panelKey) {
-    return json({ ok: false, error: 'bad panel key' }, 401);
-  }
 
   if (p === '/job') {
     const job = String(body.job || '');
@@ -452,7 +488,7 @@ if (isNodeRuntime) {
           res.end(await out.text());
         });
       })
-      .listen(port, () => console.log(`[Mercury] panel on http://localhost:${port}/  bot ${CONFIG.botName} -> ${CONFIG.host}:${CONFIG.port}`));
+      .listen(port, CONTROL_HOST, () => console.log(`[Mercury] panel on http://${CONTROL_HOST}:${port}/  bot ${CONFIG.botName} -> ${CONFIG.host}:${CONFIG.port}`));
   })();
 }
 
