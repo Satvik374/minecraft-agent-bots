@@ -38,6 +38,70 @@ const BOT_CONTROL_HOST = '127.0.0.1'; // panel bind in mode 1; env BOT_CONTROL_H
 const PANEL_KEY = '';          // set the same key here and in BOT_PANEL_KEY to require header X-Panel-Key
 
 
+// reconnect-policy:start
+// Shared reconnect rules, kept identical in every bot file and tested by
+// tests/reconnect.test.js. A disconnect the server means to be final --
+// ban, whitelist, bad session, version mismatch -- stops the bot instead
+// of retrying (and never rotates names to slip past it). Anything else
+// retries with exponential backoff and jitter, without a retry limit, so
+// a server restart longer than a few minutes no longer kills the bot.
+// Set BOT_RECONNECT=false to turn reconnecting off.
+function disconnectText(reason) {
+  if (reason == null) return '';
+  if (typeof reason === 'string') {
+    try { return disconnectText(JSON.parse(reason)); } catch (e) { return reason; }
+  }
+  if (typeof reason === 'object') {
+    let out = typeof reason.text === 'string' ? reason.text : '';
+    if (Array.isArray(reason.extra)) out += reason.extra.map(disconnectText).join('');
+    if (out) return out;
+    try { return JSON.stringify(reason); } catch (e) { return ''; }
+  }
+  return String(reason);
+}
+
+const FATAL_DISCONNECT = /\b(banned?|blacklisted?|whitelist(?:ed)?|invalid session|session (?:is )?invalid|invalid token|expired token|outdated (?:client|server)|unsupported (?:client|version|protocol)|version mismatch)\b/i;
+
+function classifyDisconnect(reason) {
+  return FATAL_DISCONNECT.test(disconnectText(reason)) ? 'fatal' : 'transient';
+}
+
+function reconnectDelay(attempt, random) {
+  const n = Math.max(1, Math.floor(attempt) || 1);
+  const base = Math.min(300000, 5000 * 2 ** (n - 1));
+  const r = typeof random === 'function' ? random() : Math.random();
+  return Math.round(base * (0.8 + 0.4 * Math.min(1, Math.max(0, r))));
+}
+
+function createReconnectPolicy(options) {
+  const stableMs = (options && options.stableMs) || 60000;
+  let attempts = 0;
+  let spawnedAt = null;
+  let stopped = false;
+  return {
+    get attempts() { return attempts; },
+    get stopped() { return stopped; },
+    noteSpawn(now) { spawnedAt = now == null ? Date.now() : now; },
+    // {action:'reconnect', attempt, delay} or {action:'stop', fatal, reason}.
+    // The attempt counter resets only after a connection stayed up for
+    // stableMs, so a login-then-kick loop keeps backing off.
+    noteDisconnect(reason, now, random) {
+      const at = now == null ? Date.now() : now;
+      if (spawnedAt != null && at - spawnedAt >= stableMs) attempts = 0;
+      spawnedAt = null;
+      if (stopped) return { action: 'stop', fatal: true, reason: disconnectText(reason) };
+      if (classifyDisconnect(reason) === 'fatal') {
+        stopped = true;
+        return { action: 'stop', fatal: true, reason: disconnectText(reason) };
+      }
+      attempts += 1;
+      return { action: 'reconnect', attempt: attempts, delay: reconnectDelay(attempts, random) };
+    },
+    stop() { stopped = true; },
+  };
+}
+// reconnect-policy:end
+
 // panel-access:start
 // Who may drive this bot? A panel key (header X-Panel-Key) always wins.
 // Without a key, only a loopback bind is allowed, so a panel exposed on a
@@ -205,13 +269,38 @@ const JOB_MS = BOT_JOB_MS;
 const startedAt = Date.now();
 let lastError = null;
 
-const bot = mineflayer.createBot({ host: HOST, port: PORT, username: name, version: VERSION, auth: AUTH });
-bot.loadPlugin(pf.pathfinder);
+let bot = null;
+let kickReason = null;
+const reconnectPolicy = createReconnectPolicy();
+const reconnectEnabled = process.env.BOT_RECONNECT !== 'false';
 
-bot.on('spawn', () => console.log(`[${name}] spawned at ${pos()}`));
-bot.on('kicked', (r) => { lastError = 'kicked: ' + JSON.stringify(r); console.log(`[${name}]`, lastError); });
-bot.on('error', (e) => { lastError = e.message; console.log(`[${name}] error`, e.message); });
-bot.on('end', (r) => { lastError = lastError || 'end: ' + r; console.log(`[${name}] ended`, r); });
+function connect() {
+  bot = mineflayer.createBot({ host: HOST, port: PORT, username: name, version: VERSION, auth: AUTH });
+  bot.loadPlugin(pf.pathfinder);
+
+  bot.on('spawn', () => {
+    reconnectPolicy.noteSpawn();
+    lastError = null;
+    console.log(`[${name}] spawned at ${pos()}`);
+  });
+  bot.on('kicked', (r) => { kickReason = r; lastError = 'kicked: ' + JSON.stringify(r); console.log(`[${name}]`, lastError); });
+  bot.on('error', (e) => { lastError = e.message; console.log(`[${name}] error`, e.message); });
+  bot.on('end', (r) => {
+    lastError = lastError || 'end: ' + r;
+    console.log(`[${name}] ended`, r);
+    const decision = reconnectPolicy.noteDisconnect(kickReason || r);
+    kickReason = null;
+    if (!reconnectEnabled) return;
+    if (decision.action === 'stop') {
+      lastError = 'not reconnecting: ' + decision.reason;
+      console.log(`[${name}]`, lastError);
+      return;
+    }
+    console.log(`[${name}] reconnecting in ${decision.delay} ms (try ${decision.attempt})`);
+    setTimeout(connect, decision.delay);
+  });
+}
+connect();
 
 setInterval(() => {
   try { bot.setControlState('jump', true); setTimeout(() => bot.setControlState('jump', false), 300); } catch (e) {}
@@ -247,6 +336,7 @@ function status() {
     inventory: items(),
     uptimeSec: Math.round((Date.now() - startedAt) / 1000),
     ping: bot.player ? bot.player.ping : null,
+    reconnects: reconnectPolicy.attempts,
     lastError,
   };
 }
@@ -542,6 +632,7 @@ const server = http.createServer(async (req, res) => {
         stopAll();
         return send(200, { ok: true });
       case '/quit':
+        reconnectPolicy.stop();
         bot.quit();
         return send(200, { ok: true });
       default:

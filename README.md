@@ -75,6 +75,20 @@ remote control:
 - Mercury and Magie worker writes (jobs, roster, chat) always need the key,
   because a worker URL is public.
 
+## Reconnects
+
+Every bot reconnects by itself when the connection drops (server restart,
+network blip), with exponential backoff and jitter: 5s doubling up to a
+5-minute cap, no retry limit. The attempt counter resets only after a
+connection stayed up for a minute, so a login-then-kick loop keeps backing
+off instead of hammering the server.
+
+A disconnect the server means to be final — ban, blacklist, whitelist,
+invalid session, version mismatch — stops the bot with a clear log line
+instead of retrying. It never rotates usernames to slip past a ban; fix
+the cause and restart the bot. `POST /quit` also stays quit. Set
+`BOT_RECONNECT=false` to turn reconnecting off entirely.
+
 ## Env
 
 | Name | Default | Meaning |
@@ -85,3 +99,4 @@ remote control:
 | MC_AUTH | offline | use `microsoft` for a paid account |
 | BOT_CONTROL_HOST | 127.0.0.1 | panel bind address; only widen it with a panel key set |
 | BOT_PANEL_KEY | (none) | if set, panel calls need header `X-Panel-Key` with this value |
+| BOT_RECONNECT | true | set `false` to never reconnect after a disconnect |

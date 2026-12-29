@@ -9,7 +9,7 @@
     "nova": "node Nova.js NovaBot --port=3107",
     "iris": "node Iris.js IrisBot --port=3103",
     "magie": "node Magie.js MagieBot --port=3104",
-    "test": "node --test tests/panel-access.test.js"
+    "test": "node --test tests/panel-access.test.js tests/reconnect.test.js"
   },
   "dependencies": {
     "mineflayer": "^4.39.1",

@@ -54,6 +54,70 @@ const CONFIG = {
 // ------------------------------------------------------------------
 const isNode = typeof process !== 'undefined' && typeof require === 'function';
 
+// reconnect-policy:start
+// Shared reconnect rules, kept identical in every bot file and tested by
+// tests/reconnect.test.js. A disconnect the server means to be final --
+// ban, whitelist, bad session, version mismatch -- stops the bot instead
+// of retrying (and never rotates names to slip past it). Anything else
+// retries with exponential backoff and jitter, without a retry limit, so
+// a server restart longer than a few minutes no longer kills the bot.
+// Set BOT_RECONNECT=false to turn reconnecting off.
+function disconnectText(reason) {
+  if (reason == null) return '';
+  if (typeof reason === 'string') {
+    try { return disconnectText(JSON.parse(reason)); } catch (e) { return reason; }
+  }
+  if (typeof reason === 'object') {
+    let out = typeof reason.text === 'string' ? reason.text : '';
+    if (Array.isArray(reason.extra)) out += reason.extra.map(disconnectText).join('');
+    if (out) return out;
+    try { return JSON.stringify(reason); } catch (e) { return ''; }
+  }
+  return String(reason);
+}
+
+const FATAL_DISCONNECT = /\b(banned?|blacklisted?|whitelist(?:ed)?|invalid session|session (?:is )?invalid|invalid token|expired token|outdated (?:client|server)|unsupported (?:client|version|protocol)|version mismatch)\b/i;
+
+function classifyDisconnect(reason) {
+  return FATAL_DISCONNECT.test(disconnectText(reason)) ? 'fatal' : 'transient';
+}
+
+function reconnectDelay(attempt, random) {
+  const n = Math.max(1, Math.floor(attempt) || 1);
+  const base = Math.min(300000, 5000 * 2 ** (n - 1));
+  const r = typeof random === 'function' ? random() : Math.random();
+  return Math.round(base * (0.8 + 0.4 * Math.min(1, Math.max(0, r))));
+}
+
+function createReconnectPolicy(options) {
+  const stableMs = (options && options.stableMs) || 60000;
+  let attempts = 0;
+  let spawnedAt = null;
+  let stopped = false;
+  return {
+    get attempts() { return attempts; },
+    get stopped() { return stopped; },
+    noteSpawn(now) { spawnedAt = now == null ? Date.now() : now; },
+    // {action:'reconnect', attempt, delay} or {action:'stop', fatal, reason}.
+    // The attempt counter resets only after a connection stayed up for
+    // stableMs, so a login-then-kick loop keeps backing off.
+    noteDisconnect(reason, now, random) {
+      const at = now == null ? Date.now() : now;
+      if (spawnedAt != null && at - spawnedAt >= stableMs) attempts = 0;
+      spawnedAt = null;
+      if (stopped) return { action: 'stop', fatal: true, reason: disconnectText(reason) };
+      if (classifyDisconnect(reason) === 'fatal') {
+        stopped = true;
+        return { action: 'stop', fatal: true, reason: disconnectText(reason) };
+      }
+      attempts += 1;
+      return { action: 'reconnect', attempt: attempts, delay: reconnectDelay(attempts, random) };
+    },
+    stop() { stopped = true; },
+  };
+}
+// reconnect-policy:end
+
 // panel-access:start
 // Who may drive this bot? A panel key (header X-Panel-Key) always wins.
 // Without a key, only a loopback bind is allowed, so a panel exposed on a
@@ -154,8 +218,9 @@ if (isNode) {
   let bot = null;
   let lastError = null;
   let busy = null;
-  let reconnects = 0;
-  let quitting = false;
+  let kickReason = null;
+  const reconnectPolicy = createReconnectPolicy();
+  const reconnectEnabled = process.env.BOT_RECONNECT !== 'false';
 
   // One action at a time, with a hard time limit.
   async function withLock(label, fn) {
@@ -177,21 +242,25 @@ if (isNode) {
     bot.loadPlugin(pf.pathfinder);
 
     bot.once('spawn', () => {
-      reconnects = 0;
+      reconnectPolicy.noteSpawn();
       lastError = null;
       console.log(`[${name}] spawned at ${pos()}`);
     });
-    bot.on('kicked', (r) => { lastError = 'kicked: ' + JSON.stringify(r); console.log(`[${name}]`, lastError); });
+    bot.on('kicked', (r) => { kickReason = r; lastError = 'kicked: ' + JSON.stringify(r); console.log(`[${name}]`, lastError); });
     bot.on('error', (e) => { lastError = e.message; console.log(`[${name}] error:`, e.message); });
     bot.on('end', (r) => {
       lastError = lastError || ('end: ' + r);
       console.log(`[${name}] connection ended`, r);
-      if (quitting) return;
-      if (reconnects >= 5) { lastError = 'gave up after 5 reconnects. Check host and port in CONFIG.'; return; }
-      reconnects++;
-      const wait = Math.min(30000, 2000 * reconnects);
-      console.log(`[${name}] reconnecting in ${wait} ms (try ${reconnects})`);
-      setTimeout(connect, wait);
+      const decision = reconnectPolicy.noteDisconnect(kickReason || r);
+      kickReason = null;
+      if (!reconnectEnabled) return;
+      if (decision.action === 'stop') {
+        lastError = 'not reconnecting: ' + decision.reason;
+        console.log(`[${name}]`, lastError);
+        return;
+      }
+      console.log(`[${name}] reconnecting in ${decision.delay} ms (try ${decision.attempt})`);
+      setTimeout(connect, decision.delay);
     });
   }
 
@@ -223,7 +292,7 @@ if (isNode) {
       players: Object.keys((bot && bot.players) || {}),
       inventory: inventory(),
       busy,
-      reconnects,
+      reconnects: reconnectPolicy.attempts,
       lastError,
     };
   }
@@ -372,7 +441,7 @@ if (isNode) {
           stopAll();
           return send(200, { ok: true, stopped: true });
         case '/quit':
-          quitting = true;
+          reconnectPolicy.stop();
           if (bot) bot.quit();
           return send(200, { ok: true, left: true });
         default:
