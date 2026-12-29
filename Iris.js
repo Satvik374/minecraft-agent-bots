@@ -130,6 +130,55 @@ function panelAccess(host, expectedKey, givenKey) {
 }
 // panel-access:end
 
+// input-validation:start
+// Panel input rules, identical in every bot file. Handlers used to feed
+// body fields straight into Math.floor/goal constructors, so a missing or
+// non-numeric coordinate became a NaN goal, /place called placeBlock(null),
+// and a roster URL could point anywhere while the worker forwards the panel
+// key to it. Validate first, answer 400, never guess.
+function coordNumber(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+function validCoord(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  const x = coordNumber(body.x);
+  const y = coordNumber(body.y);
+  const z = coordNumber(body.z);
+  if (x === null || y === null || z === null) return null;
+  if (Math.abs(x) > 30000000 || Math.abs(z) > 30000000) return null;
+  if (y < -512 || y > 1024) return null;
+  return { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) };
+}
+function validName(value) {
+  // Minecraft usernames and agent names: letters, digits, underscore.
+  return typeof value === 'string' && /^[A-Za-z0-9_]{1,32}$/.test(value) ? value : null;
+}
+function validItemName(value) {
+  return typeof value === 'string' && /^[a-z0-9_][a-z0-9_:\-]{0,79}$/i.test(value) ? value : null;
+}
+function validCount(value, max) {
+  const n = coordNumber(value);
+  if (n === null || !Number.isInteger(n) || n < 1 || n > (max || 10000)) return null;
+  return n;
+}
+function validPanelUrl(value) {
+  // Roster URLs receive forwarded panel requests (with the panel key), so
+  // only plain http/https without embedded credentials. Empty stays empty.
+  if (value === undefined || value === null || value === '') return '';
+  if (typeof value !== 'string' || value.length > 300) return null;
+  let u;
+  try { u = new URL(value); } catch (e) { return null; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+  if (u.username || u.password) return null;
+  return u.origin + u.pathname.replace(/\/+$/, '');
+}
+// input-validation:end
+
 const IS_WORKER = typeof router !== 'undefined';
 
 if (IS_WORKER) {
@@ -582,35 +631,48 @@ const server = http.createServer(async (req, res) => {
         if (!body.text) return send(400, { error: 'text is required' });
         bot.chat(String(body.text).slice(0, 250));
         return send(200, { ok: true });
-      case '/goto':
-        bot.pathfinder.setGoal(goalNear(body, 1));
-        return send(200, { ok: true, going: [body.x, body.y, body.z] });
+      case '/goto': {
+        const c = validCoord(body);
+        if (!c) return send(400, { error: 'x, y, z must be numbers inside the world' });
+        bot.pathfinder.setGoal(goalNear(c, 1));
+        return send(200, { ok: true, going: [c.x, c.y, c.z] });
+      }
       case '/look': {
-        const p = bot.entity.position.offset(body.x - bot.entity.position.x, body.y - bot.entity.position.y, body.z - bot.entity.position.z);
+        const c = validCoord(body);
+        if (!c) return send(400, { error: 'x, y, z must be numbers inside the world' });
+        const p = bot.entity.position.offset(c.x - bot.entity.position.x, c.y - bot.entity.position.y, c.z - bot.entity.position.z);
         await bot.lookAt(p);
         return send(200, { ok: true });
       }
       case '/mine': {
-        const block = bot.blockAt({ x: Math.floor(body.x), y: Math.floor(body.y), z: Math.floor(body.z) });
-        if (!block) return send(404, { error: 'no block there' });
+        const c = validCoord(body);
+        if (!c) return send(400, { error: 'x, y, z must be numbers inside the world' });
+        const block = bot.blockAt(c);
+        if (!block || block.name === 'air') return send(404, { error: 'no block there' });
         await bot.dig(block);
         return send(200, { ok: true, mined: block.name });
       }
       case '/place': {
-        const item = bot.inventory.items().find((i) => i.name === body.item);
+        const c = validCoord(body);
+        const itemName = validItemName(body.item);
+        if (!c || !itemName) return send(400, { error: 'x, y, z and a valid item name are required' });
+        const item = bot.inventory.items().find((i) => i.name === itemName);
         if (!item) return send(404, { error: 'item not in inventory' });
+        const ref = bot.blockAt({ x: c.x, y: c.y - 1, z: c.z });
+        if (!ref || ref.name === 'air') return send(404, { error: 'no block below to place against' });
         await bot.equip(item, 'hand');
-        const ref = bot.blockAt({ x: Math.floor(body.x), y: Math.floor(body.y) - 1, z: Math.floor(body.z) });
         await bot.placeBlock(ref, { x: 0, y: 1, z: 0 });
         return send(200, { ok: true });
       }
       case '/follow': {
+        if (!validName(body.player)) return send(400, { error: 'player must be a valid username' });
         const target = bot.players[body.player] && bot.players[body.player].entity;
         if (!target) return send(404, { error: 'player not found' });
         bot.pathfinder.setGoal(new pf.goals.GoalFollow(target, 2), true);
         return send(200, { ok: true });
       }
       case '/come':
+        if (body.player !== undefined && !validName(body.player)) return send(400, { error: 'player must be a valid username' });
         return send(200, await come(body.player || 'Satvik'));
       case '/job':
         return send(200, await runJobWithCap(body));

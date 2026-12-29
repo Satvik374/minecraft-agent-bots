@@ -100,3 +100,12 @@ the cause and restart the bot. `POST /quit` also stays quit. Set
 | BOT_CONTROL_HOST | 127.0.0.1 | panel bind address; only widen it with a panel key set |
 | BOT_PANEL_KEY | (none) | if set, panel calls need header `X-Panel-Key` with this value |
 | BOT_RECONNECT | true | set `false` to never reconnect after a disconnect |
+## Panel input validation
+
+Panel bodies are validated before the bot acts: `/goto`, `/look`, `/mine`,
+`/place` and Nova's `/build` need numeric `x, y, z` inside the world
+(numeric strings are accepted), `/place` and `/build` need a valid item
+name, `/follow` and `/come` need a valid username, job `count` must be a
+positive whole number, and roster URLs must be plain `http(s)` without
+embedded credentials (workers forward the panel key to them). Bad input
+gets a `400` instead of a NaN goal or a 500.

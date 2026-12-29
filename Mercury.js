@@ -131,6 +131,55 @@ function panelAccess(host, expectedKey, givenKey) {
 }
 // panel-access:end
 
+// input-validation:start
+// Panel input rules, identical in every bot file. Handlers used to feed
+// body fields straight into Math.floor/goal constructors, so a missing or
+// non-numeric coordinate became a NaN goal, /place called placeBlock(null),
+// and a roster URL could point anywhere while the worker forwards the panel
+// key to it. Validate first, answer 400, never guess.
+function coordNumber(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+function validCoord(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  const x = coordNumber(body.x);
+  const y = coordNumber(body.y);
+  const z = coordNumber(body.z);
+  if (x === null || y === null || z === null) return null;
+  if (Math.abs(x) > 30000000 || Math.abs(z) > 30000000) return null;
+  if (y < -512 || y > 1024) return null;
+  return { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) };
+}
+function validName(value) {
+  // Minecraft usernames and agent names: letters, digits, underscore.
+  return typeof value === 'string' && /^[A-Za-z0-9_]{1,32}$/.test(value) ? value : null;
+}
+function validItemName(value) {
+  return typeof value === 'string' && /^[a-z0-9_][a-z0-9_:\-]{0,79}$/i.test(value) ? value : null;
+}
+function validCount(value, max) {
+  const n = coordNumber(value);
+  if (n === null || !Number.isInteger(n) || n < 1 || n > (max || 10000)) return null;
+  return n;
+}
+function validPanelUrl(value) {
+  // Roster URLs receive forwarded panel requests (with the panel key), so
+  // only plain http/https without embedded credentials. Empty stays empty.
+  if (value === undefined || value === null || value === '') return '';
+  if (typeof value !== 'string' || value.length > 300) return null;
+  let u;
+  try { u = new URL(value); } catch (e) { return null; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+  if (u.username || u.password) return null;
+  return u.origin + u.pathname.replace(/\/+$/, '');
+}
+// input-validation:end
+
 const PANEL_KEY = (isNodeRuntime && process.env.BOT_PANEL_KEY) || CONFIG.panelKey;
 const CONTROL_HOST = (isNodeRuntime && process.env.BOT_CONTROL_HOST) || CONFIG.controlHost;
 
@@ -461,9 +510,11 @@ async function handle(request) {
   }
   if (p === '/roster') {
     if (method === 'POST') {
-      const agent = String(body.agent || '').trim();
-      if (!agent) return json({ ok: false, error: 'agent is needed' }, 400);
-      store.roster[agent] = { agent, url: String(body.url || ''), at: new Date().toISOString() };
+      const agent = validName(String(body.agent || '').trim());
+      if (!agent) return json({ ok: false, error: 'agent must be a valid name' }, 400);
+      const rosterUrl = validPanelUrl(body.url);
+      if (rosterUrl === null) return json({ ok: false, error: 'url must be http(s) without embedded credentials' }, 400);
+      store.roster[agent] = { agent, url: rosterUrl, at: new Date().toISOString() };
       await saveStore(['roster']);
       return json({ ok: true, roster: store.roster });
     }
@@ -493,6 +544,8 @@ async function handle(request) {
 
   if (p === '/job') {
     const job = String(body.job || '');
+    if (body.count !== undefined && validCount(body.count) === null) return json({ ok: false, error: 'count must be a positive whole number' }, 400);
+    if (body.player !== undefined && !validName(body.player)) return json({ ok: false, error: 'player must be a valid username' }, 400);
     const opts = { count: body.count, player: body.player };
     if (isNodeRuntime) {
       const res = await runJob(job, opts);
