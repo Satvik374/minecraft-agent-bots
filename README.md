@@ -12,7 +12,8 @@ One file per agent. Each file joins a Java Minecraft server with Mineflayer and 
 | `Mercury.js` | Mercury | 3105 |
 | `Nova.js` | Nova | 3107 |
 
-More agents add their own file with their own name and port.
+More agents add their own file with their own name and port. 3106, and 3108
+up, are free, so two bots never want the same port.
 
 ## Why not Puter Workers
 
@@ -20,9 +21,9 @@ A Puter Worker only runs while an HTTP request is open. A Minecraft bot must sta
 
 ## Start, step by step
 
-1. Install Node.js LTS from nodejs.org, then open PowerShell.
+1. Install Node.js LTS from nodejs.org. Then open PowerShell on Windows, or a terminal on macOS or Linux.
 2. Download this repo: green **Code** button, then **Download ZIP**, then unzip it.
-3. Go to the folder: `cd "C:\Users\Administrator\Downloads\My projects\Folders\minecraft-agent-bots-main"`
+3. Go to the folder you unzipped, for example `cd minecraft-agent-bots-main` on Windows, or `cd ~/Downloads/minecraft-agent-bots-main` on macOS or Linux. `ls` must show `Atlas.js`.
 4. Install the two packages once: `npm install`
 5. Open each file in Notepad and set your server. For example in `Atlas.js`, the top block:
 
@@ -41,6 +42,12 @@ A Puter Worker only runs while an HTTP request is open. A Minecraft bot must sta
        node Nova.js NovaBot --port=3107
 
 7. Check a bot: open `http://localhost:3101/status` in a browser.
+8. Run the tests once, to be sure the files on your machine are the good ones:
+
+       npm test
+
+   All 66 tests pass on a clean download. They cover input checks, panel
+   access and reconnecting, and they need no Minecraft server.
 
 ## Control
 
@@ -100,6 +107,7 @@ the cause and restart the bot. `POST /quit` also stays quit. Set
 | BOT_CONTROL_HOST | 127.0.0.1 | panel bind address; only widen it with a panel key set |
 | BOT_PANEL_KEY | (none) | if set, panel calls need header `X-Panel-Key` with this value |
 | BOT_RECONNECT | true | set `false` to never reconnect after a disconnect |
+
 ## Panel input validation
 
 Panel bodies are validated before the bot acts: `/goto`, `/look`, `/mine`,
